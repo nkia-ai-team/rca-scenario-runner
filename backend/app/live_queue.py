@@ -100,26 +100,55 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # dump has landed at 02:30 KST.
 PROTECTION_WINDOW_START_KST = dt_time(23, 20)
 PROTECTION_WINDOW_END_KST = dt_time(2, 30)
-# Start-time cap (2026-12-10, testbed-services compile-plan START_CAP_KEY): a controller in the live registry may name
-# the KST wall clock "HH:MM" after which its injection must not start (allowed 00:00 to HH:MM of each KST day; no lower
-# bound). The executors already refuse a live preflight or run past it (testbed-services executor_common
-# start_cap_refusal); the queue would read that as a failed run and restart the cycle, two more 2h10m lead-ins that
-# only end later still. So the cycle queue reads the same cap and pauses instead: before a cycle whose earliest
-# injection (now + normal + buffer) is past it, at buffer end when now is past it, and when a run failed on the
-# executor's refusal (its reason carries the key).
+# Start-time window (2026-12-10, testbed-services compile-plan START_CAP_KEY, START_FLOOR_KEY): a controller in the live
+# registry may name the KST wall clock "HH:MM" after which its injection must not start (the cap) and the one before
+# which it must not start (the floor), per KST day; a floor later than the cap is a window across midnight. The
+# executors already refuse a live preflight or run outside it (testbed-services executor_common start_cap_refusal);
+# the queue would read that as a failed run and restart the cycle, more 2h10m lead-ins that never land better. So the
+# cycle queue reads the same window. Past the cap it pauses: before a cycle whose earliest injection (now + normal +
+# buffer) is past it, at buffer end when now is past it, and when a run failed on the executor's refusal (its reason
+# carries a key). Before the floor it holds the cycle start in cycle_reset for at most START_FLOOR_MAX_WAIT (the
+# harness started it a little early: waiting costs that much idle time and keeps the day), and pauses when the floor
+# is further off (a long hold would keep the whole queue, and every other scenario, waiting for hours).
 START_CAP_KEY = "start_not_after_kst"
+START_FLOOR_KEY = "start_not_before_kst"
+START_WINDOW_KEYS = (START_FLOOR_KEY, START_CAP_KEY)
 _START_CAP_PATTERN = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
-def start_cap_passed(cap: object, at: datetime) -> bool:
-    """True when an injection starting at ``at`` would break the cap. An unreadable cap counts as passed (fail
-    closed); a naive ``at`` is read as UTC like every runner timestamp."""
-    if not isinstance(cap, str) or not _START_CAP_PATTERN.fullmatch(cap):
-        return True
+def start_window_position(floor: object, cap: object, at: datetime) -> tuple[str, datetime | None]:
+    """Where an injection starting at ``at`` falls: ("inside", None), ("before_floor", that day's floor moment),
+    ("after_cap", None) or ("unreadable", None). None for a bound means it is absent; a naive ``at`` is read as UTC
+    like every runner timestamp. Bounds are inclusive."""
+    for value in (floor, cap):
+        if value is not None and (not isinstance(value, str) or not _START_CAP_PATTERN.fullmatch(value)):
+            return "unreadable", None
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
     local = at.astimezone(ZoneInfo("Asia/Seoul"))
-    return local > local.replace(hour=int(cap[:2]), minute=int(cap[3:]), second=0, microsecond=0)
+
+    def bound(value: object) -> datetime | None:
+        if value is None:
+            return None
+        text = str(value)
+        return local.replace(hour=int(text[:2]), minute=int(text[3:]), second=0, microsecond=0)
+
+    low, high = bound(floor), bound(cap)
+    if low is not None and high is not None and low > high:
+        return ("inside", None) if local >= low or local <= high else ("before_floor", low)
+    if low is not None and local < low:
+        return "before_floor", low
+    if high is not None and local > high:
+        return "after_cap", None
+    return "inside", None
+
+
+def start_cap_passed(cap: object, at: datetime) -> bool:
+    """True when an injection starting at ``at`` would break the cap. An unreadable or absent cap counts as passed
+    (fail closed)."""
+    if cap is None:
+        return True
+    return start_window_position(None, cap, at)[0] != "inside"
 # Functional readiness (capture self-check, lucida login, preflight signals)
 # proves live connectivity, so a green result is trusted for a short TTL; any
 # failure is re-probed on the next call for fast recovery.
@@ -459,6 +488,8 @@ def _cycle_duration(env_name: str, default: timedelta) -> timedelta:
 CYCLE_NORMAL_DURATION = _cycle_duration("CYCLE_NORMAL_SEC", timedelta(hours=2))
 CYCLE_BUFFER_DURATION = _cycle_duration("CYCLE_BUFFER_SEC", timedelta(minutes=10))
 CYCLE_COOLDOWN_DURATION = _cycle_duration("CYCLE_COOLDOWN_SEC", timedelta(minutes=30))
+# How long the cycle start may be held for a controller's start floor (START_FLOOR_KEY above); further off, it pauses.
+START_FLOOR_MAX_WAIT = _cycle_duration("START_FLOOR_MAX_WAIT_SEC", timedelta(hours=1))
 # Same-scenario cycle restarts are bounded to break infinite loops: two
 # consecutive restarts are allowed, the third pauses (spec §2.2 resume table).
 MAX_CYCLE_RESTARTS = 2
@@ -1668,12 +1699,23 @@ class LiveScenarioQueue:
         if not self._transition_due(state):
             return state
         scenario_id = state.scenario_ids[state.next_index]
-        # The earliest this cycle can inject; a later start cap pause costs nothing, a restore and a lead-in do.
-        capped = self._start_cap_blocker(
-            scenario_id, self.clock.now() + CYCLE_NORMAL_DURATION + CYCLE_BUFFER_DURATION, "earliest injection"
+        # The earliest this cycle can inject; a start window pause or hold here costs nothing, a restore and a lead-in do.
+        now = self.clock.now()
+        window, window_reason, hold = self._start_window_gate(
+            scenario_id, now + CYCLE_NORMAL_DURATION + CYCLE_BUFFER_DURATION, "earliest injection", may_wait=True
         )
-        if capped is not None:
-            return self._pause(state, capped)
+        if window == "pause":
+            return self._pause(state, window_reason or "start cap")
+        if window == "wait" and hold is not None:
+            held = state.model_copy(
+                update={
+                    "expected_transition_at": self._format(now + hold + timedelta(seconds=1)),
+                    "reason": window_reason,
+                    "updated_at": self._format(now),
+                }
+            )
+            self._write(held)
+            return held
         try:
             golden = self._restore_golden(scenario_id)
         except Exception as error:
@@ -1955,9 +1997,9 @@ class LiveScenarioQueue:
         self, state: LiveQueueState, scenario_id: str
     ) -> tuple[LiveQueueState | None, PreflightVerdict | None]:
         verdict = None
-        capped = self._start_cap_blocker(scenario_id, self.clock.now(), "injection")
-        if capped is not None:
-            return self._pause(state, capped), None
+        window, window_reason, _ = self._start_window_gate(scenario_id, self.clock.now(), "injection")
+        if window != "go":
+            return self._pause(state, window_reason or "start cap"), None
         # The cycle queue does not re-run readiness between scenarios; the archive state is
         # checked here so no injection starts on a drifting baseline (needs a person: pause).
         archive_checks, archive_details = self._archive_state_readiness()
@@ -2355,37 +2397,72 @@ class LiveScenarioQueue:
             encoding="utf-8",
         )
 
-    def _start_cap(self, scenario_id: str) -> object | None:
-        """The scenario's START_CAP_KEY in the live controller registry, None when it has none or no registry is
-        configured. An unreadable registry also gives None: the executors still refuse past the cap, the queue only
-        loses the early stop (and falls back to restarting the cycle on the refusal)."""
+    def _start_window(self, scenario_id: str) -> tuple[object | None, object | None]:
+        """(floor, cap) of the scenario in the live controller registry (START_FLOOR_KEY, START_CAP_KEY), None for a
+        bound it does not have. No registry configured, or one that cannot be read, gives (None, None): the executors
+        still refuse outside the window, the queue only loses the early stop (and restarts the cycle on the refusal)."""
         if self.scenario_registry_path is None:
-            return None
+            return None, None
         try:
             registry = json.loads(Path(self.scenario_registry_path).read_text(encoding="utf-8"))
             controller = (registry.get("controllers") or {}).get(scenario_id)
         except Exception as error:
-            logger.warning("start cap unreadable for %s: %s: %s", scenario_id, type(error).__name__, error)
-            return None
-        return controller.get(START_CAP_KEY) if isinstance(controller, dict) else None
+            logger.warning("start window unreadable for %s: %s: %s", scenario_id, type(error).__name__, error)
+            return None, None
+        if not isinstance(controller, dict):
+            return None, None
+        return controller.get(START_FLOOR_KEY), controller.get(START_CAP_KEY)
 
-    def _start_cap_blocker(self, scenario_id: str, at: datetime, what: str) -> str | None:
-        """Pause reason when ``scenario_id``'s injection starting at ``at`` would break its start cap."""
-        cap = self._start_cap(scenario_id)
-        if cap is None or not start_cap_passed(cap, at):
-            return None
-        local = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(ZoneInfo("Asia/Seoul"))
-        reason = (
-            f"start cap: {scenario_id} {what} {local.strftime('%Y-%m-%d %H:%M')} KST is after its "
-            f"{START_CAP_KEY} {cap!r}; not starting it (hold it for a day it fits, or cancel)"
-        )
+    def _start_cap(self, scenario_id: str) -> object | None:
+        """The scenario's START_CAP_KEY (see _start_window)."""
+        return self._start_window(scenario_id)[1]
+
+    def _start_window_gate(
+        self, scenario_id: str, at: datetime, what: str, *, may_wait: bool = False
+    ) -> tuple[str, str | None, timedelta | None]:
+        """("go", None, None), ("wait", reason, how long) or ("pause", reason, None) for ``scenario_id``'s injection
+        starting at ``at``. Only a caller that may hold (``may_wait``) gets "wait", and only for a floor at most
+        START_FLOOR_MAX_WAIT away."""
+        floor, cap = self._start_window(scenario_id)
+        if floor is None and cap is None:
+            return "go", None, None
+        position, floor_at = start_window_position(floor, cap, at)
+        if position == "inside":
+            return "go", None, None
+        aware = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        local = aware.astimezone(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M")
+        if position == "after_cap":
+            reason = (
+                f"start cap: {scenario_id} {what} {local} KST is after its "
+                f"{START_CAP_KEY} {cap!r}; not starting it (hold it for a day it fits, or cancel)"
+            )
+        elif position == "unreadable":
+            reason = (
+                f"start cap: {scenario_id} {what} {local} KST: its start window ({START_FLOOR_KEY} {floor!r}, "
+                f"{START_CAP_KEY} {cap!r}) is unreadable; not starting it (fix controllers.json)"
+            )
+        else:
+            assert floor_at is not None
+            gap = floor_at - aware
+            if may_wait and gap <= START_FLOOR_MAX_WAIT:
+                reason = (
+                    f"start floor: {scenario_id} {what} {local} KST is before its {START_FLOOR_KEY} {floor!r}; "
+                    f"holding the cycle start {math.ceil(gap.total_seconds() / 60)} min"
+                )
+                logger.warning("live queue: %s", reason)
+                return "wait", reason, gap
+            further = f" by more than {int(START_FLOOR_MAX_WAIT.total_seconds() // 60)} min" if may_wait else ""
+            reason = (
+                f"start cap: {scenario_id} {what} {local} KST is before its {START_FLOOR_KEY} {floor!r}{further}; "
+                "not starting it (start it nearer its window, or cancel)"
+            )
         logger.warning("live queue: %s", reason)
-        return reason
+        return "pause", reason, None
 
     def _restart_or_cap_pause(self, state: LiveQueueState, reason: str) -> LiveQueueState:
-        """A run the executor refused for its start cap is not retried by a cycle restart: every restart starts later
-        still. Pause with the refusal; any other failure restarts the cycle as before."""
-        if START_CAP_KEY in reason:
+        """A run the executor refused for its start window is not retried by a cycle restart: every restart only starts
+        later. Pause with the refusal; any other failure restarts the cycle as before."""
+        if any(key in reason for key in START_WINDOW_KEYS):
             return self._pause(state, f"start cap: executor refused the injection: {reason}")
         return self._restart_cycle(state, reason)
 

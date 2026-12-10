@@ -3261,8 +3261,12 @@ KST_0400 = datetime(2026, 12, 9, 19, 0, tzinfo=timezone.utc)  # 2026-12-10 04:00
 
 
 def _cap_registry(tmp_path: Path, caps: dict) -> Path:
+    """caps: scenario id -> cap "HH:MM", None (no bound) or a dict of controller window keys."""
     path = tmp_path / "controllers-start-cap.json"
-    controllers = {sid: ({"start_not_after_kst": cap} if cap is not None else {}) for sid, cap in caps.items()}
+    controllers = {
+        sid: (cap if isinstance(cap, dict) else {"start_not_after_kst": cap} if cap is not None else {})
+        for sid, cap in caps.items()
+    }
     path.write_text(json.dumps({"controllers": controllers}), encoding="utf-8")
     return path
 
@@ -3387,3 +3391,172 @@ def test_an_unreadable_registry_gives_no_early_stop(tmp_path: Path) -> None:
     (tmp_path / "broken.json").write_text("{", encoding="utf-8")
     queue.scenario_registry_path = tmp_path / "broken.json"
     assert queue._start_cap("F01-R") is None
+
+
+# --- start-time floor (2026-12-10, controllers.json start_not_before_kst) --------
+
+WINDOW = {"start_not_before_kst": "05:10", "start_not_after_kst": "07:00"}
+KST_0230 = datetime(2026, 12, 9, 17, 30, tzinfo=timezone.utc)  # 2026-12-10 02:30 KST
+
+
+def test_start_window_position_reads_both_bounds_on_the_kst_day() -> None:
+    from app.live_queue import start_window_position
+
+    utc = timezone.utc
+    assert start_window_position("05:10", "07:00", datetime(2026, 12, 9, 20, 9, 59, tzinfo=utc)) == (
+        "before_floor", datetime(2026, 12, 10, 5, 10, tzinfo=timezone(timedelta(hours=9))))
+    assert start_window_position("05:10", "07:00", datetime(2026, 12, 9, 20, 10, tzinfo=utc))[0] == "inside"
+    assert start_window_position("05:10", "07:00", datetime(2026, 12, 9, 22, 0, tzinfo=utc))[0] == "inside"
+    assert start_window_position("05:10", "07:00", datetime(2026, 12, 9, 22, 0, 1, tzinfo=utc))[0] == "after_cap"
+    assert start_window_position("05:10", None, datetime(2026, 12, 10, 14, 59, tzinfo=utc))[0] == "inside"
+    assert start_window_position(None, None, datetime(2026, 12, 10, 3, 0, tzinfo=utc))[0] == "inside"
+    # Across midnight: 22:00 to 02:00 KST.
+    kst = timezone(timedelta(hours=9))
+    assert start_window_position("22:00", "02:00", datetime(2026, 12, 10, 23, 30, tzinfo=kst))[0] == "inside"
+    assert start_window_position("22:00", "02:00", datetime(2026, 12, 11, 1, 30, tzinfo=kst))[0] == "inside"
+    assert start_window_position("22:00", "02:00", datetime(2026, 12, 11, 12, 0, tzinfo=kst)) == (
+        "before_floor", datetime(2026, 12, 11, 22, 0, tzinfo=kst))
+    assert start_window_position("5:10", "07:00", datetime(2026, 12, 10, 3, 0, tzinfo=utc))[0] == "unreadable"
+
+
+@pytest.mark.asyncio
+async def test_start_floor_holds_a_cycle_started_a_little_early_then_injects_inside(tmp_path: Path) -> None:
+    """02:30 KST + 2h10m = 04:40, 30 minutes before a 05:10 floor: the cycle start waits in cycle_reset (no restore),
+    then runs and injects at the floor."""
+    queue, runner, clock, restores = await _capped_queue(tmp_path, {"F01-R": WINDOW}, KST_0230)
+
+    state = await queue.tick()
+
+    assert state.phase == "cycle_reset"
+    assert state.reason == (
+        "start floor: F01-R earliest injection 2026-12-10 04:40 KST is before its start_not_before_kst '05:10'; "
+        "holding the cycle start 30 min"
+    )
+    assert state.expected_transition_at == "2026-12-09T18:00:01Z"
+    assert restores == [] and runner.started == []
+    assert (await queue.tick()).phase == "cycle_reset"  # still held
+
+    clock.value = state_expected(state)
+    state = await _advance_to_injection(queue, runner, clock, scenario_id="F01-R", start=False)
+
+    assert restores == ["F01-R"]
+    assert clock.value >= datetime(2026, 12, 9, 20, 10, tzinfo=timezone.utc)  # at or after 05:10 KST
+
+
+@pytest.mark.asyncio
+async def test_start_floor_far_off_pauses_instead_of_holding_the_queue(tmp_path: Path) -> None:
+    queue, runner, clock, restores = await _capped_queue(
+        tmp_path, {"F01-R": WINDOW}, KST_0230 - timedelta(hours=1, minutes=30)
+    )  # 01:00 KST: earliest 03:10, two hours before the floor
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.reason == (
+        "start cap: F01-R earliest injection 2026-12-10 03:10 KST is before its start_not_before_kst '05:10' by more "
+        "than 60 min; not starting it (start it nearer its window, or cancel)"
+    )
+    assert restores == [] and runner.started == []
+
+
+@pytest.mark.asyncio
+async def test_start_floor_at_buffer_end_pauses_rather_than_injecting(tmp_path: Path) -> None:
+    """The buffer gate never holds: an injection that would start before the floor there pauses. (The registry got a
+    later floor while the cycle ran, as a deploy in the normal window would do.)"""
+    queue, runner, clock, _ = await _capped_queue(tmp_path, {"F01-R": WINDOW}, KST_0400)
+    state = await queue.tick()
+    assert state.phase == "cycle_normal"
+    clock.value = state_expected(state)
+    state = await queue.tick()
+    assert state.phase == "cycle_buffer"
+    queue.scenario_registry_path = _cap_registry(
+        tmp_path, {"F01-R": {"start_not_before_kst": "06:30", "start_not_after_kst": "07:00"}}
+    )
+    clock.value = state_expected(state)  # 06:10 KST
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.reason == (
+        "start cap: F01-R injection 2026-12-10 06:10 KST is before its start_not_before_kst '06:30'; "
+        "not starting it (start it nearer its window, or cancel)"
+    )
+    assert runner.started == []
+
+
+@pytest.mark.asyncio
+async def test_an_executor_floor_refusal_also_pauses(tmp_path: Path) -> None:
+    detail = (
+        "profile_apply_failed:CalledProcessError:profile control refused: profile preflight failed: "
+        "refused: start_not_before_kst 05:10: it is 2026-12-10 05:09:40 KST, before the start floor of the day; "
+        "the injection must not start now"
+    )
+    queue, runner, _, _, clock = make_cycle_queue(tmp_path)
+    queue._controller_retry_reason = lambda run_id: detail  # type: ignore[method-assign]
+    await _advance_to_injection(queue, runner, clock, scenario_id="F01-R")
+    runner.current = runner.current.model_copy(update={"status": "failed", "dirty": False})
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.reason.startswith("start cap: executor refused the injection: ")
+    assert state.cycle_restart_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_start_cap_pause_pauses_again_without_a_restore(tmp_path: Path) -> None:
+    """Review item 6 (c): resume re-enters cycle_reset, which reads the window again before any restore."""
+    queue, runner, clock, restores = await _capped_queue(
+        tmp_path, {"F01-R": "07:00"}, KST_0400 + timedelta(hours=1)
+    )
+    state = await queue.tick()
+    assert state.phase == "paused" and state.reason.startswith("start cap: ")
+
+    # resume checks readiness, which reads the registry only together with a manifest root (see _capped_queue).
+    registry, queue.scenario_registry_path = queue.scenario_registry_path, None
+    state = await queue.resume()
+    queue.scenario_registry_path = registry
+    assert state.phase == "cycle_reset"
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.reason.startswith("start cap: F01-R earliest injection 2026-12-10 07:10 KST is after")
+    assert restores == [] and runner.started == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_start_window_pauses_before_the_cycle(tmp_path: Path) -> None:
+    queue, runner, clock, restores = await _capped_queue(
+        tmp_path, {"F01-R": {"start_not_before_kst": "5:10", "start_not_after_kst": "07:00"}}, KST_0400
+    )
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.reason == (
+        "start cap: F01-R earliest injection 2026-12-10 06:10 KST: its start window (start_not_before_kst '5:10', "
+        "start_not_after_kst '07:00') is unreadable; not starting it (fix controllers.json)"
+    )
+    assert restores == []
+
+
+@pytest.mark.asyncio
+async def test_start_floor_holds_exactly_the_max_wait_and_pauses_one_second_beyond(tmp_path: Path) -> None:
+    """START_FLOOR_MAX_WAIT (60 min) is inclusive: earliest injection 04:10 KST waits for a 05:10 floor, 04:09:59
+    pauses."""
+    held, _, _, restores = await _capped_queue(
+        tmp_path, {"F01-R": WINDOW}, datetime(2026, 12, 9, 17, 0, tzinfo=timezone.utc)
+    )  # 02:00 KST
+    state = await held.tick()
+    assert state.phase == "cycle_reset"
+    assert state.reason.endswith("holding the cycle start 60 min")
+    assert restores == []
+
+    (tmp_path / "beyond").mkdir()
+    paused, _, _, restores = await _capped_queue(
+        tmp_path / "beyond", {"F01-R": WINDOW}, datetime(2026, 12, 9, 16, 59, 59, tzinfo=timezone.utc)
+    )
+    state = await paused.tick()
+    assert state.phase == "paused"
+    assert "by more than 60 min" in state.reason
+    assert restores == []
