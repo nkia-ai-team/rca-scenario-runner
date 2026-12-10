@@ -3253,3 +3253,137 @@ async def test_a_failed_119_peak_read_is_recorded_and_does_not_stop_the_cycle(tm
     assert state.phase == "cycle_cooldown"
     recorded = json.loads((runner.artifact_store.root / run_id / "preflight.json").read_text())
     assert recorded["monitoring_load_window"] == {"error": "RuntimeError: 119 unreachable"}
+
+
+# --- start-time cap (2026-12-10, controllers.json start_not_after_kst) ---------
+
+KST_0400 = datetime(2026, 12, 9, 19, 0, tzinfo=timezone.utc)  # 2026-12-10 04:00 KST
+
+
+def _cap_registry(tmp_path: Path, caps: dict) -> Path:
+    path = tmp_path / "controllers-start-cap.json"
+    controllers = {sid: ({"start_not_after_kst": cap} if cap is not None else {}) for sid, cap in caps.items()}
+    path.write_text(json.dumps({"controllers": controllers}), encoding="utf-8")
+    return path
+
+
+async def _capped_queue(tmp_path: Path, caps: dict, at: datetime):
+    queue, runner, coordinator, scheduler, clock = make_cycle_queue(tmp_path)
+    clock.value = at
+    await queue.start()
+    # Set after start: start freezes the approved list, which reads the registry only together with a manifest root.
+    queue.scenario_registry_path = _cap_registry(tmp_path, caps)
+    restores: list[str] = []
+    original = queue._restore_golden
+
+    def restore(scenario_id):
+        restores.append(scenario_id)
+        return original(scenario_id)
+
+    queue._restore_golden = restore  # type: ignore[method-assign]
+    return queue, runner, clock, restores
+
+
+def test_start_cap_reads_the_kst_day_whatever_the_clock_zone() -> None:
+    from app.live_queue import start_cap_passed
+
+    utc = timezone.utc
+    assert not start_cap_passed("07:00", datetime(2026, 12, 9, 21, 59, tzinfo=utc))  # 06:59 KST
+    assert not start_cap_passed("07:00", datetime(2026, 12, 9, 22, 0, tzinfo=utc))  # 07:00:00 KST
+    assert start_cap_passed("07:00", datetime(2026, 12, 9, 22, 0, 1, tzinfo=utc))  # 07:00:01 KST
+    assert start_cap_passed("07:00", datetime(2026, 12, 10, 14, 59, tzinfo=utc))  # 23:59 KST, same KST date
+    assert not start_cap_passed("07:00", datetime(2026, 12, 10, 15, 30, tzinfo=utc))  # 00:30 KST, next KST day
+    kst = timezone(timedelta(hours=9))
+    assert start_cap_passed("07:00", datetime(2026, 12, 10, 7, 30, tzinfo=kst))
+    assert not start_cap_passed("07:00", datetime(2026, 12, 9, 21, 0))  # naive = UTC = 06:00 KST
+    for bad in ("7:00", "24:00", "07:60", 700, None):
+        assert start_cap_passed(bad, datetime(2026, 12, 9, 18, 0, tzinfo=utc))  # unreadable: fail closed
+
+
+@pytest.mark.asyncio
+async def test_start_cap_pauses_before_a_cycle_whose_earliest_injection_is_past_it(tmp_path: Path) -> None:
+    """05:00 KST + normal 2h + buffer 10m = 07:10 KST, past a 07:00 cap: no restore, no lead-in, a pause that says why."""
+    queue, runner, clock, restores = await _capped_queue(
+        tmp_path, {"F01-R": "07:00"}, KST_0400 + timedelta(hours=1)
+    )
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.paused_from_phase == "cycle_reset"
+    assert state.reason.startswith("start cap: F01-R earliest injection 2026-12-10 07:10 KST is after")
+    assert "start_not_after_kst '07:00'" in state.reason
+    assert restores == [] and runner.started == []
+
+
+@pytest.mark.asyncio
+async def test_start_cap_lets_a_cycle_that_fits_inject(tmp_path: Path) -> None:
+    queue, runner, clock, restores = await _capped_queue(tmp_path, {"F01-R": "07:00"}, KST_0400)
+
+    state = await _advance_to_injection(queue, runner, clock, scenario_id="F01-R", start=False)
+
+    assert state.phase == "running"
+    assert restores == ["F01-R"]
+    assert clock.value == KST_0400 + timedelta(hours=2, minutes=10)  # 06:10 KST
+
+
+@pytest.mark.asyncio
+async def test_start_cap_pauses_at_buffer_end_when_the_injection_slipped_past_it(tmp_path: Path) -> None:
+    """The reset fitted (earliest 06:10 KST), but the buffer ended late (a held gate, a slow restore): at 06:20 KST a
+    06:15 cap stops the injection before runner.start, without a cycle restart."""
+    queue, runner, clock, _ = await _capped_queue(tmp_path, {"F01-R": "06:15"}, KST_0400)
+    state = await queue.tick()
+    assert state.phase == "cycle_normal"
+    clock.value = state_expected(state)
+    state = await queue.tick()
+    assert state.phase == "cycle_buffer"
+    clock.value = KST_0400 + timedelta(hours=2, minutes=20)  # 06:20 KST
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.paused_from_phase == "cycle_buffer"
+    assert state.reason.startswith("start cap: F01-R injection 2026-12-10 06:20 KST is after")
+    assert runner.started == []
+    assert state.cycle_restart_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_an_executor_start_cap_refusal_pauses_instead_of_restarting_the_cycle(tmp_path: Path) -> None:
+    """The executor refused past the cap (testbed-services executor_common): a restart would only start later."""
+    detail = (
+        "profile_apply_failed:CalledProcessError:profile control refused: profile preflight failed: "
+        "refused: start_not_after_kst 07:00: it is 2026-12-10 07:00:20 KST, after the start cap of the day; "
+        "the injection must not start now"
+    )
+    queue, runner, _, _, clock = make_cycle_queue(tmp_path)
+    queue._controller_retry_reason = lambda run_id: detail  # type: ignore[method-assign]
+    state = await _advance_to_injection(queue, runner, clock, scenario_id="F01-R")
+    runner.current = runner.current.model_copy(update={"status": "failed", "dirty": False})
+
+    state = await queue.tick()
+
+    assert state.phase == "paused"
+    assert state.reason.startswith("start cap: executor refused the injection: scenario evidence failed")
+    assert detail in state.reason
+    assert state.cycle_restart_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_start_cap_leaves_uncapped_and_unlisted_scenarios_alone(tmp_path: Path) -> None:
+    """No key, or no registry entry: the 17:00 KST cycle runs as before."""
+    for caps, sub in (({"F01-R": None}, "no-key"), ({"F01-H": "07:00"}, "unlisted")):
+        (tmp_path / sub).mkdir()
+        queue, runner, clock, restores = await _capped_queue(tmp_path / sub, caps, NOW)
+        state = await _advance_to_injection(queue, runner, clock, scenario_id="F01-R", start=False)
+        assert state.phase == "running", sub
+        assert restores == ["F01-R"], sub
+
+
+def test_an_unreadable_registry_gives_no_early_stop(tmp_path: Path) -> None:
+    queue, _, _, _, _ = make_cycle_queue(tmp_path)
+    queue.scenario_registry_path = tmp_path / "missing.json"
+    assert queue._start_cap("F01-R") is None
+    (tmp_path / "broken.json").write_text("{", encoding="utf-8")
+    queue.scenario_registry_path = tmp_path / "broken.json"
+    assert queue._start_cap("F01-R") is None

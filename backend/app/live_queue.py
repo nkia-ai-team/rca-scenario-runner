@@ -100,6 +100,26 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # dump has landed at 02:30 KST.
 PROTECTION_WINDOW_START_KST = dt_time(23, 20)
 PROTECTION_WINDOW_END_KST = dt_time(2, 30)
+# Start-time cap (2026-12-10, testbed-services compile-plan START_CAP_KEY): a controller in the live registry may name
+# the KST wall clock "HH:MM" after which its injection must not start (allowed 00:00 to HH:MM of each KST day; no lower
+# bound). The executors already refuse a live preflight or run past it (testbed-services executor_common
+# start_cap_refusal); the queue would read that as a failed run and restart the cycle, two more 2h10m lead-ins that
+# only end later still. So the cycle queue reads the same cap and pauses instead: before a cycle whose earliest
+# injection (now + normal + buffer) is past it, at buffer end when now is past it, and when a run failed on the
+# executor's refusal (its reason carries the key).
+START_CAP_KEY = "start_not_after_kst"
+_START_CAP_PATTERN = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def start_cap_passed(cap: object, at: datetime) -> bool:
+    """True when an injection starting at ``at`` would break the cap. An unreadable cap counts as passed (fail
+    closed); a naive ``at`` is read as UTC like every runner timestamp."""
+    if not isinstance(cap, str) or not _START_CAP_PATTERN.fullmatch(cap):
+        return True
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    local = at.astimezone(ZoneInfo("Asia/Seoul"))
+    return local > local.replace(hour=int(cap[:2]), minute=int(cap[3:]), second=0, microsecond=0)
 # Functional readiness (capture self-check, lucida login, preflight signals)
 # proves live connectivity, so a green result is trusted for a short TTL; any
 # failure is re-probed on the next call for fast recovery.
@@ -1648,6 +1668,12 @@ class LiveScenarioQueue:
         if not self._transition_due(state):
             return state
         scenario_id = state.scenario_ids[state.next_index]
+        # The earliest this cycle can inject; a later start cap pause costs nothing, a restore and a lead-in do.
+        capped = self._start_cap_blocker(
+            scenario_id, self.clock.now() + CYCLE_NORMAL_DURATION + CYCLE_BUFFER_DURATION, "earliest injection"
+        )
+        if capped is not None:
+            return self._pause(state, capped)
         try:
             golden = self._restore_golden(scenario_id)
         except Exception as error:
@@ -1929,6 +1955,9 @@ class LiveScenarioQueue:
         self, state: LiveQueueState, scenario_id: str
     ) -> tuple[LiveQueueState | None, PreflightVerdict | None]:
         verdict = None
+        capped = self._start_cap_blocker(scenario_id, self.clock.now(), "injection")
+        if capped is not None:
+            return self._pause(state, capped), None
         # The cycle queue does not re-run readiness between scenarios; the archive state is
         # checked here so no injection starts on a drifting baseline (needs a person: pause).
         archive_checks, archive_details = self._archive_state_readiness()
@@ -2037,7 +2066,7 @@ class LiveScenarioQueue:
                     state, self._with_run_reason(f"DIRTY run: {current.run_id}", current.run_id)
                 )
             if current.status != "succeeded":
-                return self._restart_cycle(
+                return self._restart_or_cap_pause(
                     state,
                     self._with_run_reason(
                         f"scenario evidence failed: {current.run_id}", current.run_id
@@ -2050,7 +2079,7 @@ class LiveScenarioQueue:
             evidence_error = self._with_run_reason(evidence_error, state.current_run_id)
             if "did not recover cleanly" in evidence_error:
                 return self._pause(state, evidence_error)
-            return self._restart_cycle(state, evidence_error)
+            return self._restart_or_cap_pause(state, evidence_error)
         job = self._capture_job(state.current_run_id)
         if job is None:
             if capture_enabled():
@@ -2325,6 +2354,40 @@ class LiveScenarioQueue:
             + "\n",
             encoding="utf-8",
         )
+
+    def _start_cap(self, scenario_id: str) -> object | None:
+        """The scenario's START_CAP_KEY in the live controller registry, None when it has none or no registry is
+        configured. An unreadable registry also gives None: the executors still refuse past the cap, the queue only
+        loses the early stop (and falls back to restarting the cycle on the refusal)."""
+        if self.scenario_registry_path is None:
+            return None
+        try:
+            registry = json.loads(Path(self.scenario_registry_path).read_text(encoding="utf-8"))
+            controller = (registry.get("controllers") or {}).get(scenario_id)
+        except Exception as error:
+            logger.warning("start cap unreadable for %s: %s: %s", scenario_id, type(error).__name__, error)
+            return None
+        return controller.get(START_CAP_KEY) if isinstance(controller, dict) else None
+
+    def _start_cap_blocker(self, scenario_id: str, at: datetime, what: str) -> str | None:
+        """Pause reason when ``scenario_id``'s injection starting at ``at`` would break its start cap."""
+        cap = self._start_cap(scenario_id)
+        if cap is None or not start_cap_passed(cap, at):
+            return None
+        local = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(ZoneInfo("Asia/Seoul"))
+        reason = (
+            f"start cap: {scenario_id} {what} {local.strftime('%Y-%m-%d %H:%M')} KST is after its "
+            f"{START_CAP_KEY} {cap!r}; not starting it (hold it for a day it fits, or cancel)"
+        )
+        logger.warning("live queue: %s", reason)
+        return reason
+
+    def _restart_or_cap_pause(self, state: LiveQueueState, reason: str) -> LiveQueueState:
+        """A run the executor refused for its start cap is not retried by a cycle restart: every restart starts later
+        still. Pause with the refusal; any other failure restarts the cycle as before."""
+        if START_CAP_KEY in reason:
+            return self._pause(state, f"start cap: executor refused the injection: {reason}")
+        return self._restart_cycle(state, reason)
 
     def _restart_cycle(self, state: LiveQueueState, reason: str) -> LiveQueueState:
         """Restart the current scenario's cycle from trainer_reset. Two
