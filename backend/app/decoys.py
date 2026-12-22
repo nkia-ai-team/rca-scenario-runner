@@ -11,7 +11,15 @@ Two user decisions (2026-11-09) narrow that: a decoy only goes to a target
 *off* the fault path, and never to a target the answer key says did not change
 (otherwise the decoy makes that answer-key sentence false). Both are computed
 from the answer key when the schedule is drawn (``excluded_targets``), not kept
-as a hand list. Until the product records Deployment changes (plan item P4),
+as a hand list. User decision 2026-12-22 narrows "the fault path" for the S
+testbed only (namespaces in ``NARROW_PATH_NAMESPACES``): there a target is on the
+path only when it is the root cause, the trigger or a ``scoring.accept`` name
+(victims in ``scoring.partial`` and targets the answer key merely mentions may
+carry a decoy), and the no-change reading looks only at the fact fields
+(``FACT_FIELDS``). On 2026-12-22 all 13 S answer keys listed all four servers
+in accept or partial, so under the 2026-11-09 reading no S server took a decoy. T and
+the Kubernetes domains keep the 2026-11-09 reading unchanged.
+Until the product records Deployment changes (plan item P4),
 the policy enables only the restart kind; the others stay in the code and are
 switched on by weight.
 
@@ -363,6 +371,19 @@ def _scenario_names(scenario: Mapping[str, Any]) -> set[str]:
     return names
 
 
+def _core_names(scenario: Mapping[str, Any]) -> set[str]:
+    """The narrow path (user decision 2026-12-22, S only): root cause, trigger and scoring.accept, no partial."""
+    root = scenario.get("root_cause") or {}
+    scoring = scenario.get("scoring") or {}
+    raw: list[Any] = [root.get("target_id"), root.get("trigger_target_id"), *list(scoring.get("accept") or [])]
+    names: set[str] = set()
+    for item in raw:
+        if isinstance(item, str) and item:
+            names.add(item)
+            names.add(item.split(":", 1)[0])
+    return names
+
+
 # A sentence says something did not change when it carries a change word and a
 # negation (review2 B4: Korean restart words, lists such as "롤아웃, 새
 # ReplicaSet, 파드 재시작이 없다", particles such as "배포나 재시작이 아님").
@@ -413,6 +434,12 @@ _KOREAN_NAMES: dict[str, tuple[str, ...]] = {"gateway": ("게이트웨이",)}
 # Answer-key fields that are scored. Under path_scope="scored" every target they
 # name is out, whatever the sentence says (review2 B4).
 SCORED_FIELDS = frozenset({"root_cause", "scoring", "must_support", "must_rule_out"})
+# User decision 2026-12-22 (S testbed only): the namespaces whose own targets are read with the narrow path (root
+# cause, trigger and scoring.accept; no partial, no mentioned) and whose no-change reading uses FACT_FIELDS only.
+NARROW_PATH_NAMESPACES = frozenset({"civil-petition-sms-vm"})
+# The answer-key fields that state facts about the recording. Elsewhere (code_anchor, infra_anchor, beyond_data,
+# story notes) "deploy/..." paths and "없음" read as no-change sentences that say nothing about the servers.
+FACT_FIELDS = frozenset({"must_support", "must_rule_out", "distinguishing_evidence", "distinguishing_evidence_ko"})
 
 
 # Words that name a domain without naming one of its apps (the domain key from
@@ -608,17 +635,21 @@ def scenario_namespace(policy: DecoyPolicy, scenario: Mapping[str, Any]) -> str 
 
 
 def stated_unchanged(
-    policy: DecoyPolicy, scenario: Mapping[str, Any]
+    policy: DecoyPolicy, scenario: Mapping[str, Any], *, fields: frozenset[str] | None = None
 ) -> dict[str, list[tuple[str, str]]]:
     """Targets the answer key says did not change -> [(field, sentence)].
 
     A decoy rollout on such a target would make the sentence false for that
     recording, so these are never decoy targets (user decision 2026-11-09).
-    The extraction is mechanical; it errs toward excluding."""
+    The extraction is mechanical; it errs toward excluding. With ``fields``
+    only sentences under those top-level answer-key fields are read (the S
+    narrow reading, user decision 2026-12-22)."""
     namespace = scenario_namespace(policy, scenario)
     named = named_namespaces(policy, scenario)
     found: dict[str, list[tuple[str, str]]] = {}
     for field, text in _answer_key_texts(scenario):
+        if fields is not None and field.split(".", 1)[0].split("[", 1)[0] not in fields:
+            continue
         for sentence in _SENTENCE_SPLIT.split(text):
             sentence = sentence.strip()
             if not sentence or not says_no_change(sentence):
@@ -669,7 +700,32 @@ def excluded_targets(
             reasons.setdefault(key, "mentioned")
     for key in policy.scenario_exclusions.get(scenario_id, []):
         reasons.setdefault(key, "policy")
+    if home in NARROW_PATH_NAMESPACES:
+        return _narrow_reasons(policy, scenario_id, scenario, home, reasons)
     return reasons
+
+
+def _narrow_reasons(
+    policy: DecoyPolicy, scenario_id: str, scenario: Mapping[str, Any], home: str, reasons: dict[str, str]
+) -> dict[str, str]:
+    """User decision 2026-12-22 (S only): the scenario's own targets are read again with the narrow path. A target
+    is out when it is the root cause, the trigger or a scoring.accept name ("scored"), when a fact field says it did
+    not change ("stated_unchanged"), or when the policy lists it ("policy"). Every other target keeps the reason the
+    2026-11-09 reading gave, so another namespace's targets are excluded exactly as before."""
+    own = [target for target in policy.targets if target.namespace == home]
+    own_keys = {target.key for target in own}
+    narrowed = {key: why for key, why in reasons.items() if key not in own_keys}
+    core = _core_names(scenario)
+    unchanged = stated_unchanged(policy, scenario, fields=FACT_FIELDS)
+    listed = set(policy.scenario_exclusions.get(scenario_id, []))
+    for target in own:
+        if target.names() & core:
+            narrowed[target.key] = "scored"
+        elif target.key in unchanged:
+            narrowed[target.key] = "stated_unchanged"
+        elif target.key in listed:
+            narrowed[target.key] = "policy"
+    return narrowed
 
 
 def _usable_kinds(policy: DecoyPolicy, target: DecoyTarget) -> dict[str, int]:

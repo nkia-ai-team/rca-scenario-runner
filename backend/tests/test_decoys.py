@@ -794,6 +794,24 @@ def _oracle_forbidden(active, scenario, scope):
             if _CHANGE.search(sentence) and _NEG.search(sentence):
                 hits = _oracle_hits(active, sentence)
                 forbidden |= hits
+    if namespace == "civil-petition-sms-vm":
+        # User decision 2026-12-22 (S only): S's own targets are on the path only as root cause, trigger or
+        # scoring.accept, and only a fact field's no-change sentence keeps them off. Every other target keeps the
+        # 2026-11-09 oracle above.
+        own = [t for t in active.targets if t.namespace == namespace]
+        forbidden -= {t.key for t in own}
+        root = scenario.get("root_cause") or {}
+        core = {str(x).split(":", 1)[0] for x in [root.get("target_id"), root.get("trigger_target_id"),
+                                                  *((scenario.get("scoring") or {}).get("accept") or [])] if x}
+        facts = {"must_support", "must_rule_out", "distinguishing_evidence", "distinguishing_evidence_ko"}
+        unchanged = set()
+        for top, text in texts(scenario):
+            if top not in facts:
+                continue
+            for sentence in re.split(r"(?<=[.!?。])\s+|\n+|;\s|[\u2460-\u2473]", text):
+                if _CHANGE.search(sentence) and _NEG.search(sentence):
+                    unchanged |= _oracle_hits(active, sentence)
+        forbidden |= {t.key for t in own if t.names() & core or t.key in unchanged}
     return forbidden, namespace
 
 
@@ -1139,7 +1157,9 @@ def _kubernetes_scenarios_keep_their_decoys(policy: DecoyPolicy, scenarios: dict
     plain = _without_vm(policy)
     compared = 0
     for scenario_id, scenario in scenarios.items():
-        if scenario.get("domain") == "civil-petition":
+        # Both VM testbeds (T and, since ST4, S) are not Kubernetes scenarios; S drew no VM decoy before the narrow
+        # path (user decision 2026-12-22), so this check used to pass for S by accident.
+        if scenario.get("domain") in ("civil-petition", "civil-petition-sms"):
             continue
         for seed in seeds:
             kwargs = dict(seed=seed, scenario_id=scenario_id, scenario=scenario, cycle_start=CYCLE_START,
@@ -1406,7 +1426,8 @@ def test_a_policy_with_both_vm_testbeds_is_accepted_and_keeps_their_shared_names
 
 def test_an_s_scenario_draws_only_s_vms_and_never_one_its_answer_key_names() -> None:
     """Review rv-st4r L4: with both VM testbeds in the policy, an S scenario's VM decoys are S's own VMs, never T's,
-    and an S VM the answer key names (wassvr01) is never a decoy."""
+    and an S VM the answer key names as unchanged (wassvr01) is never a decoy. (User decision 2026-12-22: in S a
+    victim the answer key only mentions may carry a decoy, so wassvr01 is named in a fact field here.)"""
     document = _vm_policy().model_dump(by_alias=True, exclude_none=True)
     document["domain_namespaces"]["civil-petition-sms"] = "civil-petition-sms-vm"
     for node, kinds, alias in (("websvr01", ("config_reapply",), "웹 서버"), ("wassvr01", ("war_redeploy",), "WAS"),
@@ -1417,7 +1438,8 @@ def test_an_s_scenario_draws_only_s_vms_and_never_one_its_answer_key_names() -> 
     policy = DecoyPolicy.model_validate(document)
     scenario = {"domain": "civil-petition-sms", "root_cause": {"target_id": "uuid-dbsvr01"},
                 "scoring": {"accept": ["uuid-dbsvr01"], "partial": []},
-                "description": "dbsvr01 데이터 디스크가 가득 찬다. wassvr01 은 피해자다."}
+                "description": "dbsvr01 데이터 디스크가 가득 찬다. wassvr01 은 피해자다.",
+                "must_rule_out": ["wassvr01 배포가 아님: wassvr01 에는 재시작 줄이 없다"]}
     nodes = Counter()
     for seed in range(400):
         for record in build_schedule(policy, seed=seed, scenario_id="F98-X", scenario=scenario,
@@ -1426,3 +1448,146 @@ def test_an_s_scenario_draws_only_s_vms_and_never_one_its_answer_key_names() -> 
                 nodes[record.node] += 1
                 assert record.namespace == "civil-petition-sms-vm"
     assert set(nodes) == {"websvr01", "wassvr02"}, nodes
+
+
+# --- S narrow path (user decision 2026-12-22) ---------------------------------------------------------------------
+def _s_policy() -> DecoyPolicy:
+    document = _vm_policy().model_dump(by_alias=True, exclude_none=True)
+    document["domain_namespaces"]["civil-petition-sms"] = "civil-petition-sms-vm"
+    for node, kinds, alias in (("websvr01", ("config_reapply",), "웹 서버"), ("wassvr01", ("war_redeploy",), "WAS"),
+                               ("wassvr02", ("war_redeploy",), "WAS")):
+        target = _vm_target(node, kinds=kinds, service=node)
+        target.update(namespace="civil-petition-sms-vm", aliases=[alias])
+        document["targets"].append(target)
+    return DecoyPolicy.model_validate(document)
+
+
+S_SCENARIO = {
+    "domain": "civil-petition-sms",
+    "root_cause": {"target_id": "uuid-dbsvr01", "code_anchor": ["civil-petition/deploy/templates/web/site.conf:16 (실패 조건 인자 없음)"]},
+    "scoring": {"granularity": "node", "accept": ["dbsvr01", "uuid-dbsvr01"],
+                "partial": ["websvr01", "uuid-websvr01", "wassvr01", "uuid-wassvr01"]},
+    "description": "dbsvr01 의 PostgreSQL 이 멈춰 websvr01 과 두 WAS 가 5xx 를 낸다. wassvr02 도 피해자다.",
+    "must_support": ["dbsvr01 auth.log 감시에 운영자의 stop 줄이 들어온다"],
+}
+
+
+def test_in_s_a_victim_in_partial_or_only_mentioned_may_carry_a_decoy() -> None:
+    """User decision 2026-12-22: in S the path is the root cause, the trigger and scoring.accept. A partial victim
+    (websvr01, wassvr01) and a target only mentioned (wassvr02) stay candidates, and a no-change sentence outside
+    the fact fields (the code_anchor's "deploy ... 없음") excludes nothing."""
+    policy = _s_policy()
+    reasons = excluded_targets(policy, "F99-S", S_SCENARIO)
+    s_keys = {t.key for t in policy.targets if t.namespace == "civil-petition-sms-vm"}
+    assert not s_keys & set(reasons), reasons
+    same = {t.key for t in decoy_candidates(policy, "F99-S", S_SCENARIO)["same_domain"]}
+    assert same == s_keys
+    nodes = Counter(r.node for seed in range(300) for r in build_schedule(
+        policy, seed=seed, scenario_id="F99-S", scenario=S_SCENARIO, cycle_start=CYCLE_START,
+        buffer_start=BUFFER_START) if r.node)
+    assert set(nodes) == {"websvr01", "wassvr01", "wassvr02"}, nodes
+
+
+def test_in_s_the_root_cause_accept_and_fact_no_change_sentences_still_exclude() -> None:
+    """The narrow path still keeps the cause and every target a fact field says did not change off the decoys."""
+    policy = _s_policy()
+    scenario = json.loads(json.dumps(S_SCENARIO))
+    scenario["scoring"]["accept"] += ["wassvr02"]
+    scenario["must_rule_out"] = ["웹 서버 설정 배포가 아님: websvr01 에는 변경 줄이 없다"]
+    scenario["distinguishing_evidence_ko"] = "wassvr01 의 java pid 가 그대로이고 재시작 줄이 없다."
+    reasons = excluded_targets(policy, "F99-S", scenario)
+    assert reasons["civil-petition-sms-vm/petition-wassvr02"] == "scored"
+    assert reasons["civil-petition-sms-vm/petition-websvr01"] == "stated_unchanged"
+    assert reasons["civil-petition-sms-vm/petition-wassvr01"] == "stated_unchanged"
+    assert decoy_candidates(policy, "F99-S", scenario)["same_domain"] == []
+    listed = policy.model_copy(update={"scenario_exclusions": {"F99-S": ["civil-petition-sms-vm/petition-wassvr01"]}})
+    assert excluded_targets(listed, "F99-S", S_SCENARIO) == {"civil-petition-sms-vm/petition-wassvr01": "policy"}
+
+
+def _with_narrow(namespaces, monkeypatch, fn):
+    import app.decoys as decoys
+
+    monkeypatch.setattr(decoys, "NARROW_PATH_NAMESPACES", frozenset(namespaces))
+    return fn()
+
+
+def _decoy_choices(policy: DecoyPolicy, scenarios: dict, seeds: range) -> dict:
+    return {
+        scenario_id: (
+            excluded_targets(policy, scenario_id, scenario),
+            {k: [t.key for t in v] for k, v in decoy_candidates(policy, scenario_id, scenario).items()},
+            [[r.model_dump(mode="json") for r in build_schedule(
+                policy, seed=seed, scenario_id=scenario_id, scenario=scenario,
+                cycle_start=CYCLE_START, buffer_start=BUFFER_START)] for seed in seeds],
+        )
+        for scenario_id, scenario in scenarios.items()
+    }
+
+
+def test_the_s_narrow_path_leaves_t_and_kubernetes_decoys_byte_for_byte(monkeypatch) -> None:
+    """User decision 2026-12-22 is S only: with the S namespace narrowed or not, every T and Kubernetes scenario
+    gets the same exclusions, candidates and schedules (the 2026-11-09 reading); in an S scenario only S's own
+    targets are read again."""
+    import app.decoys as decoys
+
+    shipped = decoys.NARROW_PATH_NAMESPACES
+    assert shipped == {"civil-petition-sms-vm"}
+    policy = _s_policy()
+    scenarios = {"F01-R": SCENARIO, "F99-X": VM_SCENARIO}
+    narrow = _with_narrow(shipped, monkeypatch, lambda: _decoy_choices(policy, scenarios, range(50)))
+    wide = _with_narrow((), monkeypatch, lambda: _decoy_choices(policy, scenarios, range(50)))
+    assert json.dumps(narrow, sort_keys=True, ensure_ascii=False) == json.dumps(wide, sort_keys=True, ensure_ascii=False)
+    s_narrow = _with_narrow(shipped, monkeypatch, lambda: excluded_targets(policy, "F99-S", S_SCENARIO))
+    s_wide = _with_narrow((), monkeypatch, lambda: excluded_targets(policy, "F99-S", S_SCENARIO))
+    other = {key for key in s_wide if not key.startswith("civil-petition-sms-vm/")}
+    assert {key: s_narrow[key] for key in other} == {key: s_wide[key] for key in other}
+    assert s_wide.keys() - s_narrow.keys() == {t.key for t in policy.targets if t.namespace == "civil-petition-sms-vm"}
+
+
+def test_the_real_registry_keeps_t_and_kubernetes_decoys_under_the_s_narrow_path(monkeypatch) -> None:
+    import app.decoys as decoys
+
+    shipped = decoys.NARROW_PATH_NAMESPACES
+    active, scenarios = _real()
+    others = {sid: s for sid, s in scenarios.items() if s.get("domain") != "civil-petition-sms"}
+    assert any(s.get("domain") == "civil-petition" for s in others.values())
+    narrow = _with_narrow(shipped, monkeypatch, lambda: _decoy_choices(active, others, range(3)))
+    wide = _with_narrow((), monkeypatch, lambda: _decoy_choices(active, others, range(3)))
+    assert json.dumps(narrow, sort_keys=True, ensure_ascii=False) == json.dumps(wide, sort_keys=True, ensure_ascii=False)
+
+
+# The S VM decoy candidates of the S answer keys of 2026-12-22 under the narrow path (hand-checked list in the
+# 2026-12-22 decision report): websvr01 in six dbsvr01-caused scenarios, nothing in the other seven.
+S_CANDIDATES_20261222 = {
+    "F80-P": {"websvr01"}, "F81-R": {"websvr01"}, "F88-R": {"websvr01"}, "F90-R": {"websvr01"},
+    "F96-R": {"websvr01"}, "F80-Q": {"websvr01"},
+    "F84-R": set(), "F87-R": set(), "F92-R": set(), "F94-R": set(), "F98-R": set(), "F96-H": set(), "F86-P": set(),
+}
+
+
+def test_the_real_s_answer_keys_give_the_computed_s_candidates() -> None:
+    active, scenarios = _real()
+    if "civil-petition-sms" not in active.domain_namespaces:
+        pytest.skip("this checkout's policy has no S targets")
+    seen = 0
+    for scenario_id, expected in S_CANDIDATES_20261222.items():
+        scenario = scenarios.get(scenario_id)
+        if scenario is None or scenario.get("domain") != "civil-petition-sms":
+            continue
+        seen += 1
+        same = {t.node for t in decoy_candidates(active, scenario_id, scenario)["same_domain"] if t.node}
+        assert same == expected, scenario_id
+    assert seen
+
+
+def test_every_real_s_scenario_offers_at_most_the_s_web_server() -> None:
+    """2026-12-22 (review-decoy01a recommendation 1): until a tomcat restart is measured harmless on S, an S
+    recording's VM decoy candidates are within {websvr01}, for every S scenario the registry holds (no id fixed)."""
+    active, scenarios = _real()
+    if "civil-petition-sms" not in active.domain_namespaces:
+        pytest.skip("this checkout's policy has no S targets")
+    s_scenarios = {sid: s for sid, s in scenarios.items() if s.get("domain") == "civil-petition-sms"}
+    assert s_scenarios
+    for scenario_id, scenario in s_scenarios.items():
+        nodes = {t.node for group in decoy_candidates(active, scenario_id, scenario).values() for t in group if t.node}
+        assert nodes <= {"websvr01"}, (scenario_id, nodes)
