@@ -316,6 +316,58 @@ def test_vm_domain_probe_goes_dirty_when_the_tunnel_is_cut(tmp_path) -> None:
         "tunnel_handshake_age_sec", "tunnel_ping_lost", "tunnel_ping_max_ms"}
 
 
+def _tunnel_reads(ops, remote, clock, pings):
+    """Each fresh 66 read answers the next (received, max_ms) of `pings` (10 sent each); returns the read count."""
+    original, answers, count = ops.hypervisor_facts, iter(pings), [0]
+
+    def read():
+        received, max_ms = next(answers)
+        remote.hypervisor = {**_hypervisor(clock.value, rx=90_000_000, tx=90_000_000),
+                             "ping": {"sent": 10, "received": received, "max_ms": max_ms}}
+        count[0] += 1
+        return original()
+
+    ops.hypervisor_facts = read
+    return count
+
+
+def test_vm_domain_probe_reads_the_tunnel_once_when_no_ping_is_lost(tmp_path) -> None:
+    """User decision 2026-12-24: a clean first 10 pings decide alone (no retest)."""
+    probe, ops, remote, clock = _vm_probe(tmp_path)
+    count = _tunnel_reads(ops, remote, clock, [(10, 3.0)])
+    observations = probe.collect(now=clock.value)
+    assert count[0] == 1 and observations["tunnel_ping_lost"] == 0 and observations["tunnel_ping_max_ms"] == 3.0
+
+
+def test_vm_domain_probe_retests_the_tunnel_after_one_lost_ping(tmp_path) -> None:
+    """User decision 2026-12-24: one lost ping of the first 10 reads 20 more at once and those decide, loss and
+    latency both (12-23 F92-R lost its recording to a single lost ping)."""
+    probe, ops, remote, clock = _vm_probe(tmp_path)
+    count = _tunnel_reads(ops, remote, clock, [(9, 40.0), (10, 4.0), (9, 5.0)])
+    observations = probe.collect(now=clock.value)
+    assert count[0] == 3 and observations["tunnel_ping_lost"] == 1 and observations["tunnel_ping_max_ms"] == 5.0
+    verdict = _vm_gate(observations, clock.value)
+    assert verdict.verdict == "clean", [c for c in verdict.checks if c.status != "pass"]
+
+
+def test_vm_domain_probe_stays_dirty_when_the_retest_loses_two(tmp_path) -> None:
+    """User decision 2026-12-24: the retest passes 0 or 1 lost of 20 only; 2 stays a dirty gate."""
+    probe, ops, remote, clock = _vm_probe(tmp_path)
+    count = _tunnel_reads(ops, remote, clock, [(9, 4.0), (9, 4.0), (9, 4.0)])
+    observations = probe.collect(now=clock.value)
+    assert count[0] == 3 and observations["tunnel_ping_lost"] == 2
+    verdict = _vm_gate(observations, clock.value)
+    assert {c.name for c in verdict.checks if c.status == "fail"} == {"tunnel_ping_lost"}
+
+
+def test_vm_domain_probe_retest_with_every_ping_lost_fails_latency_too(tmp_path) -> None:
+    """A read with no answer has no max_ms; the retest then fails the latency check as well as the loss."""
+    probe, ops, remote, clock = _vm_probe(tmp_path)
+    _tunnel_reads(ops, remote, clock, [(5, 4.0), (10, 4.0), (0, None)])
+    observations = probe.collect(now=clock.value)
+    assert observations["tunnel_ping_lost"] == 10 and observations["tunnel_ping_max_ms"] == 1_000_000
+
+
 def test_vm_domain_probe_reads_the_helpers_never_handshake_value_as_none(tmp_path) -> None:
     """Review rv-t4r3 M1: the helper answers -1 when there was never a handshake. With every ping answered the
     handshake check alone must still fail (it used to pass -1 <= 150)."""

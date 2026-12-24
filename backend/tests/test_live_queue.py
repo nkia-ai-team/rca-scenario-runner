@@ -1837,7 +1837,7 @@ async def test_a_vm_domain_dirty_gate_waits_and_names_the_failing_signal(tmp_pat
     state = await queue.tick()
     assert runner.started == [] and state.preflight_attempts == 1
     assert "tunnel_handshake_age_sec=1e+06 (fail, lte 150)" in (state.reason or "")
-    assert "tunnel_ping_lost=10 (fail, eq 0)" in (state.reason or "")
+    assert "tunnel_ping_lost=10 (fail, lte 1)" in (state.reason or "")
     vm_probe.obs = dict(VM_CLEAN)
     clock.value += timedelta(minutes=5)
     await queue.tick()

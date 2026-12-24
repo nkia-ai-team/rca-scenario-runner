@@ -289,6 +289,11 @@ VM_DOMAIN_DIURNAL_PCT = (25, 15, 7, 2, 0, 2, 7, 15, 25, 37, 50, 63, 75, 85, 93, 
 VM_DOMAIN_FLOOR_SHARE = 0.5
 TUNNEL_NEVER_SEC = 1_000_000.0
 TUNNEL_PING_COUNT = 10
+# A first read that loses any ping is read again at once, TUNNEL_PING_RETEST_READS more times (10 pings each), and
+# the loss of those 20 pings decides (app.preflight TUNNEL_PING_LOST_MAX). One lost ping out of 10 cost five cycle
+# restarts in 28 judgements (12-10 ~ 12-24), two recordings lost to the start window; the clean 23 were all 0, so a
+# real cut still loses most of the retest. User decision 2026-12-24.
+TUNNEL_PING_RETEST_READS = 2
 TUNNEL_LOAD_WINDOW_SEC = 600
 TUNNEL_LOAD_WINDOW_MAX_SEC = 900
 ROUTER_CPU_WINDOW_MIN_SEC = 240
@@ -310,6 +315,15 @@ def vm_domain_target_rps(hour: int, env_line: str) -> int:
     except (KeyError, ValueError):
         raise _vm_ops.VmOpsError(f"loadgen unit environment lacks PEAK_RPS/TROUGH_RPS: {env_line[:200]!r}") from None
     return trough + ((peak - trough) * VM_DOMAIN_DIURNAL_PCT[hour % 24] + 50) // 100
+
+
+def _tunnel_ping(hypervisor: Mapping[str, Any]) -> tuple[int, int, Any]:
+    """(sent, received, max_ms) of one 66 tunnel read; fewer than TUNNEL_PING_COUNT pings cannot show a loss."""
+    ping = hypervisor.get("ping") or {}
+    sent, received = int(ping.get("sent", 0)), int(ping.get("received", 0))
+    if sent < TUNNEL_PING_COUNT:
+        raise _vm_ops.VmOpsError(f"hypervisor sent {sent} pings, expected {TUNNEL_PING_COUNT}")
+    return sent, received, ping.get("max_ms")
 
 
 def vm_domain_rps_floor(now: datetime, env_line: str) -> float:
@@ -388,11 +402,19 @@ class VmDomainPreflightProbe:
             raise _vm_ops.VmOpsError(f"{self.domain}: no 66 read for the tunnel (the T testbed's operations are off)")
         hypervisor = read_signal("tunnel", self.tunnel_ops.hypervisor_facts)
         handshake = hypervisor.get("handshake_age_sec")
-        ping = hypervisor.get("ping") or {}
-        sent, received = int(ping.get("sent", 0)), int(ping.get("received", 0))
-        if sent < TUNNEL_PING_COUNT:
-            raise _vm_ops.VmOpsError(f"hypervisor sent {sent} pings, expected {TUNNEL_PING_COUNT}")
-        max_ms = ping.get("max_ms")
+        sent, received, max_ms = _tunnel_ping(hypervisor)
+        if sent > received:
+            # Any loss in the first 10: read again at once and let the retest's 20 pings decide the loss and the
+            # latency (the first read is set aside as a whole; the max_ms limit itself is unchanged).
+            maxes = []
+            sent = received = 0
+            for _ in range(TUNNEL_PING_RETEST_READS):
+                again = read_signal("tunnel", self.tunnel_ops.hypervisor_facts)
+                again_sent, again_received, again_max = _tunnel_ping(again)
+                sent, received = sent + again_sent, received + again_received
+                maxes.append(again_max)
+                handshake = again.get("handshake_age_sec")
+            max_ms = None if any(m is None for m in maxes) else max(maxes)
         # The six VMs and 66 (T4S contract 6: the 66 executors refuse to run without its master, and a reopen there
         # leaves session lines 66's filter cannot name, so it gets the same 30-minute settle).
         masters = self.ops.supervisor.snapshot()

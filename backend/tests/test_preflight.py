@@ -183,7 +183,7 @@ def test_vm_domain_has_its_own_signal_set_and_keeps_r6_for_the_others() -> None:
     ("override", "failing"),
     [
         ({"tunnel_handshake_age_sec": 151}, "tunnel_handshake_age_sec"),
-        ({"tunnel_ping_lost": 1}, "tunnel_ping_lost"),
+        ({"tunnel_ping_lost": 2}, "tunnel_ping_lost"),
         ({"tunnel_ping_max_ms": 20.5}, "tunnel_ping_max_ms"),
         ({"tunnel_load_mbps": 20.1}, "tunnel_load_mbps"),
         ({"sms_cpu_sample_age_sec": 91}, "sms_cpu_sample_age_sec"),
@@ -260,7 +260,7 @@ def test_the_s_testbed_has_t_s_signal_set_without_the_router_rows() -> None:
     ("override", "failing"),
     [
         ({"tunnel_handshake_age_sec": 151}, "tunnel_handshake_age_sec"),
-        ({"tunnel_ping_lost": 1}, "tunnel_ping_lost"),
+        ({"tunnel_ping_lost": 2}, "tunnel_ping_lost"),
         ({"tunnel_ping_max_ms": 20.5}, "tunnel_ping_max_ms"),
         ({"tunnel_load_mbps": 20.1}, "tunnel_load_mbps"),
         ({"sms_cpu_sample_age_sec": 91}, "sms_cpu_sample_age_sec"),

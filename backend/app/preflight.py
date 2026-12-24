@@ -240,6 +240,9 @@ R6_REQUIRED_SIGNALS: frozenset[str] = frozenset(
 VM_DOMAIN = "civil-petition"
 TUNNEL_HANDSHAKE_MAX_SEC = 150.0
 TUNNEL_PING_MAX_MS = 20.0
+# Lost pings of the deciding read: 0 when the first 10 all answered, else the loss of the 20-ping retest
+# (app.preflight_probe TUNNEL_PING_RETEST_READS). Up to 1 of 20 passes (user decision 2026-12-24).
+TUNNEL_PING_LOST_MAX = 1.0
 # Mbit/s averaged over the last 10 minutes (§3-6 tunnel row: the 1-minute peak budget of both T and S).
 TUNNEL_LOAD_MAX_MBPS = 20.0
 SMS_SAMPLE_MAX_AGE_SEC = 90.0
@@ -398,7 +401,7 @@ def _vm_domain_checks(
         # The previous run's residue on this domain: armed executor guards on the VMs and 66 (§6-4 "남은 가드").
         check("residual_guards", 0.0, "eq"),
         check("tunnel_handshake_age_sec", TUNNEL_HANDSHAKE_MAX_SEC, "lte"),
-        check("tunnel_ping_lost", 0.0, "eq"),
+        check("tunnel_ping_lost", TUNNEL_PING_LOST_MAX, "lte"),
         check("tunnel_ping_max_ms", TUNNEL_PING_MAX_MS, "lte"),
         check("tunnel_load_mbps", TUNNEL_LOAD_MAX_MBPS, "lte"),
         check("sms_cpu_sample_age_sec", SMS_SAMPLE_MAX_AGE_SEC, "lte"),
