@@ -368,6 +368,92 @@ def test_vm_domain_probe_retest_with_every_ping_lost_fails_latency_too(tmp_path)
     assert observations["tunnel_ping_lost"] == 10 and observations["tunnel_ping_max_ms"] == 1_000_000
 
 
+def test_vm_domain_probe_tunnel_recheck_runs_the_whole_12_24_procedure(tmp_path) -> None:
+    """tb-master decision 2026-12-30: the buffer-end gate's delayed recheck is the 2026-12-24 procedure once more
+    (10 pings, 20 at once on any loss, the 20 decide), with both of its rounds in the record collect also keeps."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    probe, ops, remote, clock = _vm_probe(clean)
+    count = _tunnel_reads(ops, remote, clock, [(10, 3.0)])
+    assert probe.recheck_tunnel_ping() == {
+        "ten": {"sent": 10.0, "lost": 0.0, "max_ms": 3.0}, "twenty": None,
+        "tunnel_ping_lost": 0.0, "tunnel_ping_max_ms": 3.0,
+    }
+    assert count[0] == 1
+
+    lossy = tmp_path / "lossy"
+    lossy.mkdir()
+    probe, ops, remote, clock = _vm_probe(lossy)
+    count = _tunnel_reads(ops, remote, clock, [(9, 40.0), (10, 4.0), (9, 5.0)])
+    assert probe.recheck_tunnel_ping() == {
+        "ten": {"sent": 10.0, "lost": 1.0, "max_ms": 40.0},
+        "twenty": {"sent": 20.0, "lost": 1.0, "max_ms": 5.0},
+        "tunnel_ping_lost": 1.0, "tunnel_ping_max_ms": 5.0,
+    }
+    assert count[0] == 3
+
+
+def test_vm_domain_probe_keeps_its_tunnel_rounds_for_the_buffer_end_recheck(tmp_path) -> None:
+    """collect's own 12-24 procedure leaves both rounds on last_tunnel_ping (the recheck's first round)."""
+    probe, ops, remote, clock = _vm_probe(tmp_path)
+    _tunnel_reads(ops, remote, clock, [(8, 4.0), (9, 4.0), (9, None)])
+    observations = probe.collect(now=clock.value)
+    assert observations["tunnel_ping_lost"] == 2 and observations["tunnel_ping_max_ms"] == 1_000_000
+    assert probe.last_tunnel_ping == {
+        "ten": {"sent": 10.0, "lost": 2.0, "max_ms": 4.0},
+        "twenty": {"sent": 20.0, "lost": 2.0, "max_ms": None},
+        "tunnel_ping_lost": 2.0, "tunnel_ping_max_ms": 1_000_000,
+    }
+
+
+@_pytest.mark.parametrize(
+    ("late", "late_twenty", "clean"),
+    [
+        # Late 10 lose 1, its 20 lose 2: the procedure fails again -> restart (a 10-only recheck would pass it).
+        ([(9, 4.0), (9, 4.0), (9, 4.0)], (2.0, 4.0), False),
+        # Late 10 lose 1, its 20 lose 1 or 0: the procedure passes -> the tunnel rows pass.
+        ([(9, 4.0), (10, 4.0), (9, 4.0)], (1.0, 4.0), True),
+        ([(9, 4.0), (10, 3.0), (10, 3.0)], (0.0, 3.0), True),
+        # Late 10 lose none: no 20 are read and the 10 decide.
+        ([(10, 3.0)], None, True),
+    ],
+)
+def test_late_tunnel_recheck_judges_the_whole_12_24_procedure(tmp_path, late, late_twenty, clean) -> None:
+    """tb-master decision 2026-12-30: the buffer-end gate's late recheck (app.live_queue TunnelPingRecheck) is the
+    2026-12-24 procedure once more through the probe's own path: 10 pings, 20 at once on any loss, up to 1 of 20
+    passes. No new threshold or ping count."""
+    from app.live_queue import TunnelPingRecheck
+
+    probe, ops, remote, clock = _vm_probe(tmp_path)
+    count = _tunnel_reads(ops, remote, clock, [(9, 4.0), (9, 4.0), (9, 4.0)] + late)
+    observations = probe.collect(now=clock.value)  # first round: 10 lose 1, 20 lose 2 (12-29 16:49 F82-R)
+    assert observations["tunnel_ping_lost"] == 2 and count[0] == 3
+    waits: list[float] = []
+    recheck = TunnelPingRecheck(delay_sec=90, sleep=waits.append)
+    decided = recheck.apply(probe, observations, "civil-petition")
+    assert waits == [90] and count[0] == 3 + len(late)
+    record = recheck.record
+    assert record["first"]["ten"]["lost"] == 1 and record["first"]["twenty"]["lost"] == 2
+    assert record["recheck"]["ten"] == {"sent": 10.0, "lost": float(10 - late[0][0]), "max_ms": late[0][1]}
+    if late_twenty is None:
+        assert record["recheck"]["twenty"] is None and "20 not read (the 10 lost none)" in recheck.detail()
+    else:
+        assert record["recheck"]["twenty"] == {"sent": 20.0, "lost": late_twenty[0], "max_ms": late_twenty[1]}
+    assert record["passed"] is clean and recheck.recollect_due is clean
+    if clean:
+        # The gate collects again at once with the recheck's tunnel reading: no new ping, every other row read anew.
+        recheck.stage = "recollect"
+        decided = recheck.apply(probe, probe.collect(now=clock.value, reuse_tunnel_recheck=True), "civil-petition")
+        assert count[0] == 3 + len(late) and probe.last_tunnel_ping == probe.last_recheck_reading[0]
+        assert decided["tunnel_ping_lost"] == record["recheck"]["tunnel_ping_lost"]
+        assert record["recollect"]["observations"] == dict(decided)
+    verdict = _vm_gate(decided, clock.value)
+    if clean:
+        assert verdict.verdict == "clean", [c for c in verdict.checks if c.status != "pass"]
+    else:
+        assert {c.name for c in verdict.checks if c.status == "fail"} == {"tunnel_ping_lost"}
+
+
 def test_vm_domain_probe_reads_the_helpers_never_handshake_value_as_none(tmp_path) -> None:
     """Review rv-t4r3 M1: the helper answers -1 when there was never a handshake. With every ping answered the
     handshake check alone must still fail (it used to pass -1 <= 150)."""

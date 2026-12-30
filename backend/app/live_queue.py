@@ -167,6 +167,17 @@ PREFLIGHT_RECHECK_INTERVAL = timedelta(minutes=5)
 # just 15 minutes later, which is cheap next to forfeiting a dataset case.
 PREFLIGHT_MAX_ATTEMPTS = 6
 PREFLIGHT_WINDOW_LEAD = timedelta(minutes=10)
+# Buffer-end tunnel ping recheck (user decision 2026-12-29, its shape tb-master 2026-12-30). When tunnel_ping_lost
+# still fails after the probe's 2026-12-24 procedure (10 pings, 20 at once on any loss: app.preflight_probe
+# TUNNEL_PING_RETEST_READS), the gate waits this long and runs that whole procedure once more
+# (VmDomainPreflightProbe.recheck_tunnel_ping); only a second failure restarts the cycle. 12-29 16:49 F82-R restarted
+# on tunnel_ping_lost=2 (the 20 pings of that procedure) with the reads before and after mostly 0. No new threshold
+# or ping count: lte 1 and 10 then 20 pings are the gate's and the procedure's own. The wait holds no coordinator lock
+# or lease (no run is engaged at the buffer gate). It runs on the gate's worker thread inside this queue's tick, as
+# the golden restore retry wait does; start, resume and cancel refuse a cycle_buffer queue anyway, so the tick lock
+# only makes their refusal later.
+TUNNEL_PING_RECHECK_DELAY_SEC = 90
+TUNNEL_PING_LOST_CHECK = "tunnel_ping_lost"
 # The readiness gate's probe is transport, not judgement (2026-08-04 batch): a
 # partial poll makes build_preflight_checks raise by design ("fails closed"), and
 # one such hiccup used to pause the whole 44-scenario queue on the first tick —
@@ -226,6 +237,164 @@ UNKNOWN_MAX_INJECTION_SEC = 3600
 # The scenario's domain decides its preflight probe, signal set and drift gate, so a domain that cannot be read
 # (registry unreadable, no entry for the scenario) stops the injection with why (review rv-t4r3 M2).
 SCENARIO_METADATA_CHECK_NAME = "scenario_metadata"
+
+
+class TunnelPingRecheck:
+    """The delayed tunnel ping recheck of one buffer-end gate (TUNNEL_PING_RECHECK_DELAY_SEC).
+
+    ``apply`` runs between the probe's collect and the judgement, once per collect of the gate; the gate names the
+    collect with ``stage`` before it (tb-master decisions 2026-12-30):
+
+    - ``first``: the gate's first collect. Nothing happens unless tunnel_ping_lost fails. Then it waits once and runs
+      the whole 2026-12-24 procedure again (the probe's ``recheck_tunnel_ping``: 10 pings, 20 at once on any loss).
+      A recheck that passes the gate's own tunnel_ping_lost check sets ``recollect_due``: the first collect's other
+      values are stale by the wait, so the gate collects again.
+    - ``recollect``: that new collect. The probe reuses the recheck's tunnel reading instead of reading the tunnel
+      again (no repeat), so the tunnel rows are the recheck's and every other row is new. Judged as is: open
+      incidents alone go to the existing sweep path, any other failure restarts the cycle.
+    - ``after_sweep``: the collect after the incident sweep, the existing sweep path (a new collect with its own
+      tunnel reading, judged anew). Only recorded: an older pass never covers a newer fail (review-tunnel-c item 5),
+      and there is no second wait. So a tunnel_ping_lost that first fails here (the first collect's tunnel passed,
+      only open incidents failed) restarts the cycle at once with no late recheck, as before (review-tunnel-d).
+
+    ``record`` keeps every collect (its time, its values, its tunnel rounds with their 10 and 20 pings) for the
+    verdict and the reason; a failed recheck read counts as a failed recheck."""
+
+    def __init__(
+        self,
+        *,
+        delay_sec: float,
+        sleep: "Callable[[float], None]",
+        clock: "Callable[[], datetime] | None" = None,
+    ) -> None:
+        self.delay_sec = delay_sec
+        self.sleep = sleep
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.stage: Literal["first", "recollect", "after_sweep"] = "first"
+        self.record: dict[str, Any] | None = None
+        self.recollect_due = False
+
+    def _at(self) -> str:
+        return self.clock().astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def apply(self, probe: object, observations: Mapping[str, float], domain: str | None) -> Mapping[str, float]:
+        fails = self._fails(observations, domain)
+        if self.stage == "recollect":
+            # Stays as collected (its tunnel rows are the recheck's reading, nothing new was pinged).
+            self.recollect_due = False
+            if self.record is not None:
+                self.record["recollect"] = {"at": self._at(), "observations": dict(observations)}
+                logger.info("buffer-end preflight collected again after the tunnel recheck: %s", self.detail())
+            return observations
+        if self.stage == "after_sweep":
+            # Its own reading decides (no override, no second wait); kept for the record.
+            if self.record is not None and TUNNEL_PING_LOST_CHECK in observations:
+                after = self._round(getattr(probe, "last_tunnel_ping", None), observations)
+                self.record["after_sweep"] = {
+                    **after, "at": self._at(), "passed": not fails, "observations": dict(observations)
+                }
+                logger.info("buffer-end tunnel ping after the sweep: %s", self.detail())
+            return observations
+        if not fails:
+            return observations
+        first = {
+            **self._round(getattr(probe, "last_tunnel_ping", None), observations),
+            "at": self._at(),
+            "observations": dict(observations),
+        }
+        self.sleep(self.delay_sec)
+        record: dict[str, Any] = {"first": first, "delay_sec": self.delay_sec}
+        try:
+            again = self._round(probe.recheck_tunnel_ping(), None)  # type: ignore[attr-defined]
+            values = {"tunnel_ping_lost": again["tunnel_ping_lost"], "tunnel_ping_max_ms": again["tunnel_ping_max_ms"]}
+        except Exception as error:
+            record.update(recheck=None, passed=False, error=f"{type(error).__name__}: {error}"[:300], at=self._at())
+        else:
+            passed = not self._fails({**observations, **values}, domain)
+            record.update(recheck={**again, "at": self._at()}, passed=passed)
+            self.recollect_due = passed
+        self.record = record
+        logger.info("buffer-end tunnel ping recheck: %s", self.detail())
+        return observations
+
+    @staticmethod
+    def _round(procedure: object, observations: Mapping[str, float] | None) -> dict[str, Any]:
+        """One round of the procedure as the record keeps it: its 10 pings, its 20 (None when the 10 lost none) and
+        the deciding values. Without the probe's procedure record (a probe that keeps none) only the deciding values
+        of the collect are known; ten and twenty are then None."""
+        if isinstance(procedure, Mapping):
+            return {
+                "ten": procedure.get("ten"),
+                "twenty": procedure.get("twenty"),
+                "tunnel_ping_lost": float(procedure["tunnel_ping_lost"]),
+                "tunnel_ping_max_ms": float(procedure["tunnel_ping_max_ms"]),
+            }
+        if observations is None:
+            raise TypeError(f"recheck_tunnel_ping answered {type(procedure).__name__}, not a procedure record")
+        return {
+            "ten": None,
+            "twenty": None,
+            "tunnel_ping_lost": float(observations["tunnel_ping_lost"]),
+            "tunnel_ping_max_ms": float(observations.get("tunnel_ping_max_ms", float("nan"))),
+        }
+
+    @staticmethod
+    def _fails(observations: Mapping[str, float], domain: str | None) -> bool:
+        if TUNNEL_PING_LOST_CHECK not in observations:
+            return False
+        return any(
+            check.name == TUNNEL_PING_LOST_CHECK and check.evaluate().status == "fail"
+            for check in build_preflight_checks(observations, domain=domain)
+        )
+
+    @staticmethod
+    def _round_detail(name: str, round_: Mapping[str, Any]) -> str:
+        def pings(read: Mapping[str, Any]) -> str:
+            max_ms = read.get("max_ms")
+            shown = f"{max_ms:g}" if max_ms is not None else "none"
+            return f"lost {read['lost']:g} of {read['sent']:g} max_ms {shown}"
+
+        ten, twenty = round_.get("ten"), round_.get("twenty")
+        if not ten:
+            reads = "rounds not recorded"
+        elif twenty:
+            reads = f"{pings(ten)}, then {pings(twenty)}"
+        else:
+            # The 10 lost none, so the procedure read no 20 (the record keeps twenty: null).
+            reads = f"{pings(ten)}, 20 not read (the 10 lost none)"
+        return (
+            f"{name} {reads} (tunnel_ping_lost={round_['tunnel_ping_lost']:g} "
+            f"tunnel_ping_max_ms={round_['tunnel_ping_max_ms']:g})"
+        )
+
+    def detail(self) -> str:
+        """Every collect of the gate, the tunnel rounds with their 10 and 20 pings, in one phrase for the queue reason
+        and the log; empty when no recheck ran."""
+        if self.record is None:
+            return ""
+        head = (
+            "tunnel ping recheck: "
+            + self._round_detail("first", self.record["first"])
+            + f"; after {self.record['delay_sec']:g}s "
+        )
+        again = self.record.get("recheck")
+        if again is None:
+            return head + f"read failed ({self.record.get('error', '')})"
+        verdict = "pass" if self.record["passed"] else "fail"
+        text = head + self._round_detail("recheck", again) + f" ({verdict})"
+        recollect = self.record.get("recollect")
+        if recollect is not None:
+            text += f"; collected again at {recollect['at']} with the recheck's tunnel reading"
+        after = self.record.get("after_sweep")
+        if after is not None:
+            text += "; after the sweep " + self._round_detail("collect", after) + (
+                " (pass)" if after["passed"] else " (fail)"
+            )
+        return text
+
+    @property
+    def waited(self) -> bool:
+        return self.record is not None
 
 
 def _held_decoy_meta(decoys: "list[DecoyRecord]") -> list[dict[str, object]]:
@@ -802,6 +971,9 @@ class LiveScenarioQueue:
         # Settle delay before the single golden-restore retry; injected runners
         # (tests) get no artificial wait.
         self.restore_retry_delay_sec = 30 if restore_runner is None else 0
+        # The buffer-end tunnel ping recheck's wait (TunnelPingRecheck); tests replace the sleep.
+        self.tunnel_ping_recheck_delay_sec: float = TUNNEL_PING_RECHECK_DELAY_SEC
+        self._sleep: Callable[[float], None] = time.sleep
         self.required_paths = required_paths or {
             "kubeconfig": Path("/root/tb-kubeconfig"),
             "ssh_key": Path("/root/.ssh/tb_key"),
@@ -2043,28 +2215,54 @@ class LiveScenarioQueue:
                 if state.cycle_buffer_started_at
                 else None
             )
-            try:
-                verdict = self._evaluate_preflight(
-                    now, waited_sec=0, decoys=decoys, buffer_start=buffer_start, scenario_id=scenario_id
+            # A failing tunnel_ping_lost gets the 12-24 procedure once more before the verdict stands
+            # (TunnelPingRecheck). A passing recheck collects every other row again at once (R6 means clean right
+            # before t1, and the first values are a wait old), without pinging the tunnel again. That collect then
+            # meets the incident sweep as before, so open incidents left beside a recovered tunnel still get swept
+            # (12-29 16:49 F82-R failed on both); the collect after the sweep is judged on its own tunnel reading.
+            recheck = TunnelPingRecheck(
+                delay_sec=self.tunnel_ping_recheck_delay_sec, sleep=self._sleep, clock=self.clock.now
+            )
+
+            def judge(at: datetime) -> PreflightVerdict:
+                return self._evaluate_preflight(
+                    at, waited_sec=0, decoys=decoys, buffer_start=buffer_start, scenario_id=scenario_id,
+                    tunnel_recheck=recheck,
                 )
+
+            try:
+                verdict = judge(now)
+                if recheck.recollect_due:
+                    # A new now: the probe holds the loadgen summary to 30 s of it, and the R6 window ends there.
+                    now = self.clock.now().astimezone(timezone.utc)
+                    recheck.stage = "recollect"
+                    verdict = judge(now)
                 if not verdict.is_clean and self._sweep_lingering_incidents(verdict):
-                    verdict = self._evaluate_preflight(
-                        now, waited_sec=0, decoys=decoys, buffer_start=buffer_start, scenario_id=scenario_id
-                    )
+                    if recheck.waited:
+                        now = self.clock.now().astimezone(timezone.utc)
+                    recheck.stage = "after_sweep"
+                    verdict = judge(now)
             except Exception as error:
                 return (
                     self._pause(state, f"preflight probe failed for {scenario_id}: {error}"),
                     None,
                 )
             if not verdict.is_clean:
+                tunnel = recheck.detail()
                 return (
                     self._restart_cycle(
                         state,
                         f"preflight not clean at buffer end ({verdict.verdict}): "
-                        f"{self._not_clean_detail(verdict)}",
+                        f"{self._not_clean_detail(verdict)}" + (f"; {tunnel}" if tunnel else ""),
                     ),
                     None,
                 )
+            if recheck.waited:
+                # The recheck waited: the start window may have closed meanwhile (review-tunnel-c). Same check and the
+                # same way out as at the gate's start.
+                window, window_reason, _ = self._start_window_gate(scenario_id, self.clock.now(), "injection")
+                if window != "go":
+                    return self._pause(state, window_reason or "start cap"), None
         return None, verdict
 
     def _enter_cycle_running(
@@ -3404,6 +3602,7 @@ class LiveScenarioQueue:
         decoys: list[DecoyRecord] | None = None,
         buffer_start: datetime | None = None,
         scenario_id: str | None = None,
+        tunnel_recheck: TunnelPingRecheck | None = None,
     ) -> PreflightVerdict:
         """R6 gate. With decoys in the cycle, a firing alarm that one of them
         explains (its target, inside its time span, decoy finished healthy) is
@@ -3426,7 +3625,11 @@ class LiveScenarioQueue:
         if callable(set_held):
             set_held(held)
         try:
-            observations = probe.collect(now=now)
+            if tunnel_recheck is not None and tunnel_recheck.stage == "recollect":
+                # The collect right after a passing tunnel recheck: no new tunnel read (TunnelPingRecheck).
+                observations = probe.collect(now=now, reuse_tunnel_recheck=True)  # type: ignore[call-arg]
+            else:
+                observations = probe.collect(now=now)
         finally:
             if callable(set_filter):
                 set_filter(None)
@@ -3435,9 +3638,11 @@ class LiveScenarioQueue:
         excused = None
         if decoy_filter is not None and callable(set_filter):
             excused = list(getattr(probe, "last_excused_alarms", None) or [])
+        if tunnel_recheck is not None:
+            observations = tunnel_recheck.apply(probe, observations, domain)
         checks = build_preflight_checks(observations, domain=domain)
         window = (self._format(now - PREFLIGHT_WINDOW_LEAD), self._format(now))
-        return evaluate_preflight(
+        verdict = evaluate_preflight(
             window=window,
             checks=checks,
             now=now,
@@ -3446,6 +3651,9 @@ class LiveScenarioQueue:
             excused_alarms=excused,
             held_decoys=_held_decoy_meta(decoys or []) or None,
         )
+        if tunnel_recheck is not None and tunnel_recheck.record is not None:
+            verdict = verdict.model_copy(update={"tunnel_ping_recheck": dict(tunnel_recheck.record)})
+        return verdict
 
     def _sweep_lingering_incidents(self, verdict: PreflightVerdict) -> bool:
         """Close lingering incidents when they are the only hard failure.

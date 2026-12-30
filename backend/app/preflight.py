@@ -127,6 +127,10 @@ class PreflightVerdict(StrictModel):
     # VM decoys changed and held through this recording that the gate accepted (D1 (b): their changed files and
     # guards are no residue). None when there are none; the key then stays out of meta.json.
     held_decoys: list[dict[str, object]] | None = None
+    # The buffer-end gate's delayed tunnel ping recheck (app.live_queue TunnelPingRecheck, user decision 2026-12-29):
+    # the failing read, the wait, the recheck read and whether it passed. None when no recheck ran; the key then stays
+    # out of meta.json.
+    tunnel_ping_recheck: dict[str, object] | None = None
 
     @property
     def is_clean(self) -> bool:
@@ -154,6 +158,8 @@ class PreflightVerdict(StrictModel):
             document["excused_alarms"] = [dict(item) for item in self.excused_alarms]
         if self.held_decoys:
             document["held_decoys"] = [dict(item) for item in self.held_decoys]
+        if self.tunnel_ping_recheck is not None:
+            document["tunnel_ping_recheck"] = dict(self.tunnel_ping_recheck)
         return document
 
 

@@ -317,6 +317,10 @@ def vm_domain_target_rps(hour: int, env_line: str) -> int:
     return trough + ((peak - trough) * VM_DOMAIN_DIURNAL_PCT[hour % 24] + 50) // 100
 
 
+def _ms_or_none(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
 def _tunnel_ping(hypervisor: Mapping[str, Any]) -> tuple[int, int, Any]:
     """(sent, received, max_ms) of one 66 tunnel read; fewer than TUNNEL_PING_COUNT pings cannot show a loss."""
     ping = hypervisor.get("ping") or {}
@@ -375,6 +379,12 @@ class VmDomainPreflightProbe:
         # decoys.held_excuses of the cycle while the queue evaluates (set_held_decoys): the executor guards that VM
         # decoys held through the recording (D1 (b)) keep on their nodes are no residue.
         self.held: dict = {}
+        # The tunnel ping procedure record of the last collect (both rounds as read); the buffer-end gate's delayed
+        # recheck records it as its first round (app.live_queue TunnelPingRecheck).
+        self.last_tunnel_ping: dict[str, Any] | None = None
+        # The whole reading of the last recheck_tunnel_ping (record, 66 read, handshake): the collect right after a
+        # passing recheck reuses it instead of pinging again (collect reuse_tunnel_recheck).
+        self.last_recheck_reading: tuple[dict[str, Any], Mapping[str, Any], Any] | None = None
 
     def set_alarm_filter(self, alarm_filter) -> None:
         self.base.set_alarm_filter(alarm_filter)
@@ -386,7 +396,12 @@ class VmDomainPreflightProbe:
     def last_excused_alarms(self) -> list[dict]:
         return self.base.last_excused_alarms
 
-    def collect(self, *, now: datetime) -> Mapping[str, float]:
+    def collect(self, *, now: datetime, reuse_tunnel_recheck: bool = False) -> Mapping[str, float]:
+        """Every §6-4 signal read now. ``reuse_tunnel_recheck``: the tunnel rows (ping, handshake, 66 guards) are the
+        last recheck_tunnel_ping's reading and the tunnel is not pinged again (the buffer-end gate's collect right
+        after a passing recheck, tb-master decision 2026-12-30); every other row is read now as always."""
+        if reuse_tunnel_recheck and self.last_recheck_reading is None:
+            raise _vm_ops.VmOpsError(f"{self.domain}: no tunnel recheck reading to reuse")
         alive, document, env_line = read_signal("baseline_loadgen", self.ops.read_loadgen_live)
         if document.get("domain") != self.domain or "scenario_id" in document:
             raise _vm_ops.VmOpsError("loadgen live summary is not this domain's baseline document")
@@ -398,23 +413,12 @@ class VmDomainPreflightProbe:
                 f"loadgen live summary has no requests in its window (http_count={document.get('http_count')})"
             )
         facts = self._fresh_facts(now)
-        if not self.tunnel_ops.hypervisor_target:
-            raise _vm_ops.VmOpsError(f"{self.domain}: no 66 read for the tunnel (the T testbed's operations are off)")
-        hypervisor = read_signal("tunnel", self.tunnel_ops.hypervisor_facts)
-        handshake = hypervisor.get("handshake_age_sec")
-        sent, received, max_ms = _tunnel_ping(hypervisor)
-        if sent > received:
-            # Any loss in the first 10: read again at once and let the retest's 20 pings decide the loss and the
-            # latency (the first read is set aside as a whole; the max_ms limit itself is unchanged).
-            maxes = []
-            sent = received = 0
-            for _ in range(TUNNEL_PING_RETEST_READS):
-                again = read_signal("tunnel", self.tunnel_ops.hypervisor_facts)
-                again_sent, again_received, again_max = _tunnel_ping(again)
-                sent, received = sent + again_sent, received + again_received
-                maxes.append(again_max)
-                handshake = again.get("handshake_age_sec")
-            max_ms = None if any(m is None for m in maxes) else max(maxes)
+        if reuse_tunnel_recheck:
+            assert self.last_recheck_reading is not None
+            tunnel, hypervisor, handshake = self.last_recheck_reading
+        else:
+            tunnel, hypervisor, handshake = self._tunnel_ping_procedure()
+        self.last_tunnel_ping = tunnel
         # The six VMs and 66 (T4S contract 6: the 66 executors refuse to run without its master, and a reopen there
         # leaves session lines 66's filter cannot name, so it gets the same 30-minute settle).
         masters = self.ops.supervisor.snapshot()
@@ -455,8 +459,8 @@ class VmDomainPreflightProbe:
             "tunnel_handshake_age_sec": (
                 float(handshake) if handshake is not None and float(handshake) >= 0 else TUNNEL_NEVER_SEC
             ),
-            "tunnel_ping_lost": float(sent - received),
-            "tunnel_ping_max_ms": float(max_ms) if max_ms is not None else TUNNEL_NEVER_SEC,
+            "tunnel_ping_lost": tunnel["tunnel_ping_lost"],
+            "tunnel_ping_max_ms": tunnel["tunnel_ping_max_ms"],
             "tunnel_load_mbps": tunnel_load,
             **freshness,
             **router,
@@ -466,6 +470,46 @@ class VmDomainPreflightProbe:
             # Q35 condition ②: the routine operator session keeps running (any VM).
             "operator_routine_age_sec": self.ops.routine.last_ok_age_sec(now),
         }
+
+    def _tunnel_ping_procedure(self) -> tuple[dict[str, Any], Mapping[str, Any], Any]:
+        """The 2026-12-24 tunnel ping procedure: 10 pings; any loss reads TUNNEL_PING_RETEST_READS x 10 more at once and
+        those 20 decide the loss and the latency (the first read is set aside as a whole; the max_ms limit itself is
+        unchanged). Returns (the procedure's record, the first 66 read, the handshake of the last read). The record
+        holds both rounds as read (``ten``, ``twenty`` or None) and the deciding ``tunnel_ping_lost`` and
+        ``tunnel_ping_max_ms`` in collect's units."""
+        if not self.tunnel_ops.hypervisor_target:
+            raise _vm_ops.VmOpsError(f"{self.domain}: no 66 read for the tunnel (the T testbed's operations are off)")
+        hypervisor = read_signal("tunnel", self.tunnel_ops.hypervisor_facts)
+        handshake = hypervisor.get("handshake_age_sec")
+        sent, received, max_ms = _tunnel_ping(hypervisor)
+        ten = {"sent": float(sent), "lost": float(sent - received), "max_ms": _ms_or_none(max_ms)}
+        twenty = None
+        if sent > received:
+            maxes = []
+            sent = received = 0
+            for _ in range(TUNNEL_PING_RETEST_READS):
+                again = read_signal("tunnel", self.tunnel_ops.hypervisor_facts)
+                again_sent, again_received, again_max = _tunnel_ping(again)
+                sent, received = sent + again_sent, received + again_received
+                maxes.append(again_max)
+                handshake = again.get("handshake_age_sec")
+            max_ms = None if any(m is None for m in maxes) else max(maxes)
+            twenty = {"sent": float(sent), "lost": float(sent - received), "max_ms": _ms_or_none(max_ms)}
+        record = {
+            "ten": ten,
+            "twenty": twenty,
+            "tunnel_ping_lost": float(sent - received),
+            "tunnel_ping_max_ms": float(max_ms) if max_ms is not None else TUNNEL_NEVER_SEC,
+        }
+        return record, hypervisor, handshake
+
+    def recheck_tunnel_ping(self) -> dict[str, Any]:
+        """The whole 2026-12-24 tunnel ping procedure once more (_tunnel_ping_procedure: 10 pings, 20 at once on any
+        loss), nothing else. The buffer-end gate calls it TUNNEL_PING_RECHECK_DELAY_SEC after a collect whose
+        tunnel_ping_lost failed (app.live_queue TunnelPingRecheck, tb-master decision 2026-12-30). Same thresholds,
+        same ping counts, same keys and units as collect's."""
+        self.last_recheck_reading = self._tunnel_ping_procedure()
+        return self.last_recheck_reading[0]
 
     def _fresh_facts(self, now: datetime) -> dict[str, dict]:
         document = self.ops.load()

@@ -2796,6 +2796,395 @@ async def test_cycle_buffer_gate_pauses_on_vm_drift_and_restarts_on_a_dirty_vm_g
     assert "mgmt_ssh_settle_sec=600 (fail, gte 1800)" in reasons[-1], reasons
 
 
+def _proc(ten, twenty=None):
+    """A 2026-12-24 procedure record: ten = (lost, max_ms) of 10 pings, twenty = (lost, max_ms) of 20 or None."""
+    rounds = {
+        "ten": {"sent": 10.0, "lost": float(ten[0]), "max_ms": ten[1]},
+        "twenty": None if twenty is None else {"sent": 20.0, "lost": float(twenty[0]), "max_ms": twenty[1]},
+    }
+    deciding = twenty if twenty is not None else ten
+    return {**rounds, "tunnel_ping_lost": float(deciding[0]), "tunnel_ping_max_ms": float(deciding[1])}
+
+
+class _TunnelProbe(_ObsProbe):
+    """A VM probe whose collect leaves ``first`` as its tunnel procedure record and whose delayed recheck answers
+    ``rechecks`` in order (a procedure record or an error)."""
+
+    def __init__(self, obs: dict, first, rechecks) -> None:
+        super().__init__(obs)
+        self.first = first
+        self.last_tunnel_ping = None
+        self.last_recheck = None
+        self.rechecks = list(rechecks)
+        self.recheck_calls = 0
+        self.reuse_calls = 0
+        # Called right before the recollect (reuse_tunnel_recheck): lets a test change the other rows meanwhile.
+        self.before_recollect = None
+        self.nows: list = []
+
+    def collect(self, *, now, reuse_tunnel_recheck=False):
+        self.nows.append(now)
+        if not reuse_tunnel_recheck:
+            self.last_tunnel_ping = self.first
+            return super().collect(now=now)
+        self.reuse_calls += 1
+        if self.before_recollect is not None:
+            self.before_recollect(self)
+        self.calls += 1
+        self.last_tunnel_ping = self.last_recheck
+        return {
+            **self.obs,
+            "tunnel_ping_lost": self.last_recheck["tunnel_ping_lost"],
+            "tunnel_ping_max_ms": self.last_recheck["tunnel_ping_max_ms"],
+        }
+
+    def recheck_tunnel_ping(self):
+        self.recheck_calls += 1
+        answer = self.rechecks.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        self.last_recheck = answer
+        return answer
+
+
+def _tunnel_queue(tmp_path: Path, obs: dict, first, rechecks):
+    queue, runner, _, _, clock = _vm_cycle_queue(tmp_path)
+    probe = _TunnelProbe(obs, first, rechecks)
+    queue.domain_preflight_probes = {"civil-petition": probe}
+    queue.domain_pods_probe = lambda: None
+    queue.vm_domain_state = lambda: None
+    waits: list[float] = []
+    queue._sleep = waits.append  # type: ignore[method-assign]
+    return queue, runner, clock, probe, waits
+
+
+async def _tick_to_buffer_end(queue, clock):
+    await queue.start()
+    state = await queue.tick()  # -> cycle_normal
+    clock.value = state_expected(state)
+    state = await queue.tick()  # -> cycle_buffer
+    assert state.phase == "cycle_buffer"
+    clock.value = state_expected(state)
+    return await queue.tick()  # buffer end gate
+
+
+# 12-29 16:49 F82-R: the first 10 lost some, the 20 at once lost 2 (tunnel_ping_lost=2), open_incidents=4 beside it.
+_FIRST_LOST_2 = _proc((1, 40.0), (2, 3.0))
+
+
+@pytest.mark.asyncio
+async def test_buffer_gate_does_not_wait_when_the_tunnel_ping_passes(tmp_path: Path) -> None:
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 1}, _proc((1, 4.0), (1, 4.0)), []
+    )
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "running" and waits == [] and probe.recheck_calls == 0
+    preflight = json.loads((runner.artifact_store.root / state.current_run_id / "preflight.json").read_text())
+    assert "tunnel_ping_recheck" not in preflight
+
+
+@pytest.mark.asyncio
+async def test_buffer_gate_reruns_the_tunnel_procedure_once_and_injects_when_it_passes(tmp_path: Path) -> None:
+    """User decision 2026-12-29, shape tb-master 2026-12-30: a failing tunnel_ping_lost waits
+    TUNNEL_PING_RECHECK_DELAY_SEC and runs the 2026-12-24 procedure once more; a passing recheck decides the tunnel
+    rows, and both rounds (each 10 and 20 pings) are kept in preflight.json."""
+    from app.live_queue import TUNNEL_PING_RECHECK_DELAY_SEC
+    from tests.test_preflight import VM_CLEAN
+
+    assert 60 <= TUNNEL_PING_RECHECK_DELAY_SEC <= 120
+    recheck = _proc((2, 9.0), (1, 2.5))
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 2, "tunnel_ping_max_ms": 3.0}, _FIRST_LOST_2, [recheck]
+    )
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "running", state.reason
+    # tb-master 2026-12-30: a passing recheck collects every other row again, with no new tunnel read.
+    assert waits == [TUNNEL_PING_RECHECK_DELAY_SEC] and probe.recheck_calls == 1
+    assert probe.calls == 2 and probe.reuse_calls == 1
+    preflight = json.loads((runner.artifact_store.root / state.current_run_id / "preflight.json").read_text())
+    assert preflight["verdict"] == "clean"
+    checks = {check["name"]: check for check in preflight["checks"]}
+    assert checks["tunnel_ping_lost"]["value"] == 1 and checks["tunnel_ping_lost"]["pass"] is True
+    assert checks["tunnel_ping_max_ms"]["value"] == 2.5
+    at = clock.value.strftime("%Y-%m-%dT%H:%M:%SZ")  # the test sleep does not move the clock
+    first_values = {**VM_CLEAN, "tunnel_ping_lost": 2, "tunnel_ping_max_ms": 3.0}
+    assert preflight["tunnel_ping_recheck"] == {
+        "first": {**_FIRST_LOST_2, "at": at, "observations": first_values},
+        "delay_sec": TUNNEL_PING_RECHECK_DELAY_SEC,
+        "recheck": {**recheck, "at": at},
+        "passed": True,
+        "recollect": {"at": at, "observations": {**first_values, "tunnel_ping_lost": 1.0, "tunnel_ping_max_ms": 2.5}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_buffer_gate_restarts_with_both_rounds_when_the_tunnel_recheck_fails_too(tmp_path: Path) -> None:
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 2, "tunnel_ping_max_ms": 3.0}, _FIRST_LOST_2,
+        [_proc((2, 4.0), (3, 4.5))],
+    )
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "cycle_reset" and runner.started == []
+    assert len(waits) == 1 and probe.recheck_calls == 1
+    assert "preflight not clean at buffer end (dirty): tunnel_ping_lost=2 (fail, lte 1)" in state.reason
+    assert (
+        "tunnel ping recheck: first lost 1 of 10 max_ms 40, then lost 2 of 20 max_ms 3 "
+        "(tunnel_ping_lost=2 tunnel_ping_max_ms=3); after 90s "
+        "recheck lost 2 of 10 max_ms 4, then lost 3 of 20 max_ms 4.5 "
+        "(tunnel_ping_lost=3 tunnel_ping_max_ms=4.5) (fail)"
+    ) in state.reason
+    assert json.loads(queue.state_path.read_text())["reason"] == state.reason
+
+
+@pytest.mark.asyncio
+async def test_buffer_gate_restarts_when_the_tunnel_recheck_read_fails(tmp_path: Path) -> None:
+    """A recheck that cannot read the tunnel proves nothing: the first failure stands (restart, not a pause)."""
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 3}, _proc((4, 4.0), (3, 4.0)), [RuntimeError("66 helper timed out")]
+    )
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "cycle_reset" and runner.started == []
+    assert "tunnel_ping_lost=3 (fail, lte 1)" in state.reason
+    assert "after 90s read failed (RuntimeError: 66 helper timed out)" in state.reason
+
+
+def _sweep_queue(tmp_path: Path, monkeypatch, *, tunnel_after_sweep):
+    """16:49 F82-R: open_incidents=4 and tunnel_ping_lost=2 (20 pings) together; the late recheck passes. The sweep
+    closes the incidents and the collect after it reads the tunnel as ``tunnel_after_sweep`` (a procedure record)."""
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "open_incidents": 4, "tunnel_ping_lost": 2}, _FIRST_LOST_2, [_proc((0, 2.0))]
+    )
+    closed = []
+
+    def close_open_incidents():
+        closed.append(True)
+        probe.obs["open_incidents"] = 0
+        probe.obs["tunnel_ping_lost"] = tunnel_after_sweep["tunnel_ping_lost"]
+        probe.obs["tunnel_ping_max_ms"] = tunnel_after_sweep["tunnel_ping_max_ms"]
+        probe.first = tunnel_after_sweep
+        return []
+
+    monkeypatch.setattr("app.incident_close.close_open_incidents", close_open_incidents)
+    return queue, runner, clock, probe, waits, closed
+
+
+@pytest.mark.asyncio
+async def test_a_passing_tunnel_recheck_leaves_open_incidents_to_the_sweep(tmp_path: Path, monkeypatch) -> None:
+    """12-29 16:49 F82-R failed on open_incidents=4 and tunnel_ping_lost=2 together, so the sweep (open incidents
+    only) never ran. The recheck decides the tunnel before the sweep's condition is read; with the tunnel recovered
+    the incidents are swept, and the collect after the sweep is judged on its own tunnel reading: a pass injects."""
+    queue, runner, clock, probe, waits, closed = _sweep_queue(
+        tmp_path, monkeypatch, tunnel_after_sweep=_proc((0, 1.5))
+    )
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "running", state.reason
+    # first collect, recollect (recheck's tunnel reading), collect after the sweep (its own tunnel reading)
+    assert closed == [True] and probe.calls == 3 and probe.reuse_calls == 1
+    assert probe.recheck_calls == 1 and len(waits) == 1
+    preflight = json.loads((runner.artifact_store.root / state.current_run_id / "preflight.json").read_text())
+    checks = {check["name"]: check["value"] for check in preflight["checks"]}
+    assert checks["open_incidents"] == 0 and checks["tunnel_ping_lost"] == 0 and checks["tunnel_ping_max_ms"] == 1.5
+    record = preflight["tunnel_ping_recheck"]
+    assert record["passed"] is True
+    after = dict(record["after_sweep"])
+    observations = after.pop("observations")
+    assert after == {**_proc((0, 1.5)), "at": clock.value.strftime("%Y-%m-%dT%H:%M:%SZ"), "passed": True}
+    assert observations["open_incidents"] == 0 and observations["tunnel_ping_lost"] == 0
+    assert record["recollect"]["observations"]["open_incidents"] == 4  # the recollect met the sweep as before
+
+
+@pytest.mark.asyncio
+async def test_a_tunnel_failing_again_after_the_sweep_restarts_without_a_second_wait(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Review-tunnel-c item 5: the collect after the sweep is newer than the late recheck. When its own tunnel reading
+    fails again, an older pass must not cover it: the cycle restarts, with all three rounds in the reason, and the
+    late wait is not repeated."""
+    queue, runner, clock, probe, waits, closed = _sweep_queue(
+        tmp_path, monkeypatch, tunnel_after_sweep=_proc((1, 6.0), (2, 5.0))
+    )
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "cycle_reset" and runner.started == []
+    # first collect, recollect (recheck's tunnel reading), collect after the sweep (its own tunnel reading)
+    assert closed == [True] and probe.calls == 3 and probe.reuse_calls == 1
+    assert probe.recheck_calls == 1 and len(waits) == 1
+    assert "preflight not clean at buffer end (dirty): tunnel_ping_lost=2 (fail, lte 1)" in state.reason
+    assert (
+        "tunnel ping recheck: first lost 1 of 10 max_ms 40, then lost 2 of 20 max_ms 3 "
+        "(tunnel_ping_lost=2 tunnel_ping_max_ms=3); after 90s "
+        "recheck lost 0 of 10 max_ms 2, 20 not read (the 10 lost none) (tunnel_ping_lost=0 tunnel_ping_max_ms=2) "
+        "(pass); collected again at 2026-07-16T10:10:00Z with the recheck's tunnel reading; "
+        "after the sweep collect lost 1 of 10 max_ms 6, then lost 2 of 20 max_ms 5 "
+        "(tunnel_ping_lost=2 tunnel_ping_max_ms=5) (fail)"
+    ) in state.reason
+
+
+@pytest.mark.asyncio
+async def test_a_tunnel_failing_first_after_the_sweep_restarts_without_a_late_recheck(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Review-tunnel-d: the first collect's tunnel passes and only open incidents fail, so the sweep runs; when the
+    collect after the sweep is the first to fail tunnel_ping_lost, the cycle restarts at once with no late recheck
+    (tb-master 2026-12-30: the collect after the sweep is judged on its new values, no further wait). As before."""
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "open_incidents": 4}, _proc((0, 1.8)), [_proc((0, 1.0))]
+    )
+    closed = []
+
+    def close_open_incidents():
+        closed.append(True)
+        probe.obs.update(open_incidents=0, tunnel_ping_lost=2, tunnel_ping_max_ms=3.0)
+        probe.first = _FIRST_LOST_2
+        return []
+
+    monkeypatch.setattr("app.incident_close.close_open_incidents", close_open_incidents)
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "cycle_reset" and runner.started == [] and closed == [True]
+    assert waits == [] and probe.recheck_calls == 0 and probe.reuse_calls == 0 and probe.calls == 2
+    assert "preflight not clean at buffer end (dirty): tunnel_ping_lost=2 (fail, lte 1)" in state.reason
+    assert "tunnel ping recheck" not in state.reason
+
+
+@pytest.mark.asyncio
+async def test_a_recollect_after_a_passing_tunnel_recheck_restarts_on_a_new_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """tb-master decision 2026-12-30: after a passing recheck every other row is collected again (R6 means clean right
+    before t1, the first values are a wait old). A row that fails there for the first time (a new alarm) restarts the
+    cycle: not swept (only open incidents are), no second wait, no new tunnel read, every collect in the record."""
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 2}, _FIRST_LOST_2, [_proc((0, 2.0))]
+    )
+    probe.before_recollect = lambda p: p.obs.update(active_alarms=1)
+    closed = []
+    monkeypatch.setattr("app.incident_close.close_open_incidents", lambda: closed.append(True) or [])
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "cycle_reset" and runner.started == [] and closed == []
+    assert probe.calls == 2 and probe.reuse_calls == 1 and probe.recheck_calls == 1 and len(waits) == 1
+    assert "preflight not clean at buffer end (dirty): active_alarms=1 (fail, eq 0)" in state.reason
+    assert "tunnel_ping_lost=2 (fail" not in state.reason  # the tunnel rows passed on the recheck
+    assert "recheck lost 0 of 10 max_ms 2, 20 not read (the 10 lost none)" in state.reason
+    assert "collected again at " in state.reason
+
+
+@pytest.mark.asyncio
+async def test_the_collects_after_the_tunnel_recheck_wait_use_the_time_after_it(tmp_path: Path, monkeypatch) -> None:
+    """The probe holds the loadgen summary to 30 s of ``now`` and the R6 window ends at it: the recollect and the
+    collect after the sweep take the time after the wait, not the gate's first time (0cdca43b's sweep collect used
+    the first one, 90 s stale)."""
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "open_incidents": 4, "tunnel_ping_lost": 2}, _FIRST_LOST_2, [_proc((0, 2.0))]
+    )
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock.value += timedelta(seconds=seconds)
+
+    queue._sleep = sleep  # type: ignore[method-assign]
+
+    def close_open_incidents():
+        probe.obs.update(open_incidents=0, tunnel_ping_lost=0)
+        probe.first = _proc((0, 1.0))
+        return []
+
+    monkeypatch.setattr("app.incident_close.close_open_incidents", close_open_incidents)
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "running", state.reason
+    first, recollect, after_sweep = probe.nows
+    assert recollect - first == timedelta(seconds=90) and after_sweep == recollect
+    preflight = json.loads((runner.artifact_store.root / state.current_run_id / "preflight.json").read_text())
+    assert preflight["window"][1] == recollect.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.asyncio
+async def test_the_start_window_is_checked_again_after_the_tunnel_recheck_wait(tmp_path: Path) -> None:
+    """Review-tunnel-c: the wait may carry the injection past its start cap. After it the gate looks at the start
+    window again and takes the same way out as at its start (pause with the start cap reason), before any start."""
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 2}, _FIRST_LOST_2, [_proc((0, 2.0))]
+    )
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock.value += timedelta(seconds=seconds)
+
+    queue._sleep = sleep  # type: ignore[method-assign]
+    await queue.start()
+    state = await queue.tick()  # -> cycle_normal
+    clock.value = state_expected(state)
+    state = await queue.tick()  # -> cycle_buffer
+    clock.value = state_expected(state)
+    cap = clock.value + timedelta(seconds=30)  # passes during the 90 s wait
+    seen = []
+
+    def gate(scenario_id, at, what, **_kw):
+        seen.append(at)
+        if at < cap:
+            return "go", None, None
+        return "pause", f"start cap: {scenario_id} {what} is after its cap", None
+
+    queue._start_window_gate = gate  # type: ignore[method-assign]
+    state = await queue.tick()
+    assert state.phase == "paused" and runner.started == []
+    assert "start cap: F01-R injection is after its cap" in state.reason
+    assert len(waits) == 1 and len(seen) == 2 and seen[1] >= cap
+
+
+@pytest.mark.asyncio
+async def test_the_tunnel_recheck_wait_runs_off_the_event_loop(tmp_path: Path) -> None:
+    """The wait and the late reads sit in the buffer gate's worker thread: the loop (API, watchdog, heartbeat) keeps
+    turning while it sleeps (the same proof as test_cycle_buffer_preflight_gate_runs_off_the_event_loop)."""
+    import time
+
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "tunnel_ping_lost": 2}, _FIRST_LOST_2, [_proc((0, 2.0))]
+    )
+    queue._sleep = time.sleep  # type: ignore[method-assign]
+    queue.tunnel_ping_recheck_delay_sec = 0.4
+    await queue.start()
+    state = await queue.tick()  # -> cycle_normal
+    clock.value = state_expected(state)
+    state = await queue.tick()  # -> cycle_buffer
+    clock.value = state_expected(state)
+    state, beats = await _count_beats_during(queue.tick())
+    assert state.phase == "running" and probe.recheck_calls == 1
+    assert beats >= 10, f"event loop was held during the tunnel recheck wait (beats={beats})"
+
+
+@pytest.mark.asyncio
+async def test_a_failing_tunnel_recheck_keeps_the_sweep_off(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_preflight import VM_CLEAN
+
+    queue, runner, clock, probe, waits = _tunnel_queue(
+        tmp_path, {**VM_CLEAN, "open_incidents": 4, "tunnel_ping_lost": 2}, _FIRST_LOST_2,
+        [_proc((1, 2.0), (5, 2.0))],
+    )
+    closed = []
+    monkeypatch.setattr("app.incident_close.close_open_incidents", lambda: closed.append(True) or [])
+    state = await _tick_to_buffer_end(queue, clock)
+    assert state.phase == "cycle_reset" and closed == [] and probe.calls == 1
+    assert "open_incidents=4 (fail, eq 0)" in state.reason and "tunnel_ping_lost=2 (fail, lte 1)" in state.reason
+    assert "recheck lost 1 of 10 max_ms 2, then lost 5 of 20 max_ms 2" in state.reason
+
+
 @pytest.mark.asyncio
 async def test_a_vm_decoy_holds_as_rolling_until_its_revert(tmp_path: Path) -> None:
     """T4U-2 (review rv-t4u R1 (a)): a VM decoy is «rolling» after its change and is polled until the revert at the
