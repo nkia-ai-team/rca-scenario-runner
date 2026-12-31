@@ -11,7 +11,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Callable, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -248,10 +248,30 @@ class GlobalCoordinator:
             self._write(updated)
             return lease
 
-    def heartbeat(self, *, run_id: str, fencing_token: int, now: datetime, lease_sec: int) -> ActiveLease:
+    def heartbeat(
+        self,
+        *,
+        run_id: str,
+        fencing_token: int,
+        lease_sec: int,
+        now: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> ActiveLease:
+        """Renew the lease to expire lease_sec after the renewal is written.
+
+        A live renewal passes ``clock``: it is read only once the coordinator
+        lock is held. profile-control holds the same lock through an apply, so a
+        ``now`` taken before the wait would write an expires_at already short by
+        the wait, or past (d1, 2026-12-31). ``now`` stays for fixed-time callers.
+        """
         if lease_sec <= 0:
             raise ValueError("lease_sec must be positive")
+        if (now is None) == (clock is None):
+            raise ValueError("pass exactly one of now or clock")
         with self._locked() as state:
+            if clock is not None:
+                now = clock()
+            assert now is not None
             lease = self._require_lease(state, run_id, fencing_token)
             if state.cleanup_claim is not None:
                 raise RuntimeError("cleanup claim is a terminal fence for heartbeat")

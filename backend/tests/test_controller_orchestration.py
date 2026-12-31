@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import asyncio
+import fcntl
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -262,6 +265,45 @@ def test_watchdog_requests_cleanup_only_after_timeout(tmp_path: Path) -> None:
     assert expired.fencing_token == 1
 
 
+def test_heartbeat_takes_now_after_it_gets_the_coordinator_lock(tmp_path: Path) -> None:
+    """d1 (2026-12-31): profile-control holds the same coordinator lock while it
+    runs an apply. A heartbeat queued behind it must set expires_at from the
+    time it got the lock, not the time it started to wait, or the renewal it
+    writes is already short (or expired) by the wait."""
+    t0 = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    clock = {"now": t0}
+    coordinator = GlobalCoordinator(tmp_path / "state.json")
+    lease = coordinator.acquire(run_id="run-1", scenario_id="commerce:01", now=t0, lease_sec=30)
+    renewed: list = []
+    errors: list[BaseException] = []
+
+    def renew() -> None:
+        try:
+            renewed.append(
+                coordinator.heartbeat(
+                    run_id="run-1",
+                    fencing_token=lease.fencing_token,
+                    clock=lambda: clock["now"],
+                    lease_sec=30,
+                )
+            )
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    with coordinator.lock_path.open("a+", encoding="utf-8") as other_holder:
+        fcntl.flock(other_holder.fileno(), fcntl.LOCK_EX)
+        thread = threading.Thread(target=renew)
+        thread.start()
+        clock["now"] = t0 + timedelta(seconds=50)  # the other side kept the lock 50s
+        fcntl.flock(other_holder.fileno(), fcntl.LOCK_UN)
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+    assert renewed[0].heartbeat_at == t0 + timedelta(seconds=50)
+    assert renewed[0].expires_at == t0 + timedelta(seconds=80)
+    assert coordinator.snapshot().active_lease == renewed[0]
+
+
 def test_default_kubeconfig_is_canonical(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KUBECONFIG", raising=False)
     assert execution_environment()["KUBECONFIG"] == "/root/tb-kubeconfig"
@@ -326,6 +368,62 @@ async def test_runner_heartbeats_persistent_lease_while_process_runs(
     await runner._task
     assert coordinator.heartbeat_count >= 1
     assert coordinator.snapshot().active_lease is None
+
+
+async def test_runner_heartbeat_takes_now_after_a_long_coordinator_lock_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """d1 (2026-12-31): the runner's renewal must read the clock inside the
+    coordinator lock. Each renewal here waits 50s (fake time) for a lock the
+    other side holds; with lease_sec=30 a now taken before the wait writes an
+    expires_at that is already in the past when the renewal lands."""
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.value = datetime(2026, 12, 31, tzinfo=timezone.utc)
+
+        def now(self) -> datetime:
+            return self.value
+
+    clock = FakeClock()
+    got_lock_at: list[datetime] = []
+    renewals: list = []
+
+    class ContendedCoordinator(GlobalCoordinator):
+        @contextmanager
+        def _locked(self):
+            renewing = threading.current_thread().name.startswith("lease-heartbeat-")
+            if renewing:
+                clock.value += timedelta(seconds=50)  # waited behind the other holder
+                got_lock_at.append(clock.value)
+            with super()._locked() as state:
+                yield state
+
+        def heartbeat(self, **kwargs):
+            lease = super().heartbeat(**kwargs)
+            renewals.append(lease)
+            return lease
+
+    script = tmp_path / "scenario.sh"
+    script.write_text("#!/bin/sh\nsleep 0.2\n", encoding="utf-8")
+    scenario = _runner_scenario(script)
+    monkeypatch.setattr("app.runner.get_scenario", lambda _: scenario)
+    coordinator = ContendedCoordinator(tmp_path / "state.json")
+    runner = ScenarioRunner(
+        tmp_path,
+        tmp_path / "logs",
+        coordinator=coordinator,
+        lease_sec=30,
+        heartbeat_interval_sec=0.01,
+        clock=clock,
+    )
+    await runner.start(scenario.id, "run")
+    assert runner._task is not None
+    await runner._task
+    assert renewals, "no renewal ran while the script was running"
+    first = renewals[0]
+    assert first.heartbeat_at == got_lock_at[0]
+    assert first.expires_at == got_lock_at[0] + timedelta(seconds=30)
 
 
 def _heartbeat_age(coordinator: GlobalCoordinator) -> float:

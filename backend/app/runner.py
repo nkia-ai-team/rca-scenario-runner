@@ -726,7 +726,8 @@ class ScenarioRunner:
                     lambda: self.coordinator.heartbeat(
                         run_id=lease_run_id,
                         fencing_token=fencing_token,
-                        now=self.clock.now(),
+                        # Read inside the coordinator lock, not before the wait (d1).
+                        clock=self.clock.now,
                         lease_sec=self.lease_sec,
                     ),
                     interval_sec=self.heartbeat_interval_sec,
@@ -969,7 +970,8 @@ class ScenarioRunner:
                     self.coordinator.heartbeat,
                     run_id=lease_run_id,
                     fencing_token=fencing_token,
-                    now=self.clock.now(),
+                    # Read inside the coordinator lock, not before the wait (d1).
+                    clock=self.clock.now,
                     lease_sec=self.lease_sec,
                 )
                 session = await self._tick_with_cleanup_progress(runtime, run_dir, run_log)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
@@ -160,6 +162,85 @@ async def test_external_fixed_and_adaptive_manifests_reach_controller_runtime(
     assert current.log_tail == log_lines
     assert current.log_tail[0].startswith(f"[BEGIN] run={current.run_id} ")
     assert current.log_tail[-1].startswith("[END] status=clean")
+
+
+class OneTickRuntime(TerminalRuntime):
+    """ACTIVE at begin, CLEAN after one tick: drives one renewal in the tick loop."""
+
+    def __init__(self, spec) -> None:
+        super().__init__(spec)
+        self.session.status = SessionStatus.ACTIVE
+
+    async def tick(self):
+        self.session.status = SessionStatus.CLEAN
+        return self.session
+
+
+async def test_adaptive_tick_renewal_takes_now_after_a_long_coordinator_lock_wait(
+    tmp_path, monkeypatch
+) -> None:
+    """d1 (2026-12-31): the per-tick renewal of an adaptive run waits on the
+    coordinator lock that profile-control holds through an apply. It must set
+    expires_at from the time it got the lock; a now taken before the wait
+    (50s here, fake time) writes a lease of lease_sec=30 already expired."""
+    selected = manifest("calibration")
+    monkeypatch.setattr("app.runner.get_scenario", lambda _: None)
+    monkeypatch.setattr("app.runner.get_manifest", lambda _: selected)
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.value = datetime(2026, 12, 31, tzinfo=timezone.utc)
+
+        def now(self) -> datetime:
+            return self.value
+
+    clock = FakeClock()
+    got_lock_at: list[datetime] = []
+    renewals: list = []
+    renewing = threading.local()
+
+    class ContendedCoordinator(GlobalCoordinator):
+        @contextmanager
+        def _locked(self):
+            if getattr(renewing, "active", False):
+                clock.value += timedelta(seconds=50)  # waited behind the other holder
+                got_lock_at.append(clock.value)
+            with super()._locked() as state:
+                yield state
+
+        def heartbeat(self, **kwargs):
+            renewing.active = True
+            try:
+                lease = super().heartbeat(**kwargs)
+            finally:
+                renewing.active = False
+            renewals.append(lease)
+            return lease
+
+    async def no_wait(_seconds: float) -> None:
+        return None
+
+    runner = ScenarioRunner(
+        tmp_path,
+        tmp_path / "logs",
+        coordinator=ContendedCoordinator(tmp_path / "coordinator.json"),
+        runtime_factory=lambda **kwargs: OneTickRuntime(kwargs["scenario"].controller),
+        artifact_store=RunArtifactStore(tmp_path / "runs"),
+        dispatcher_path=tmp_path / "trusted-run-scenario.sh",
+        scenario_metadata_path=metadata_registry(tmp_path, selected.id),
+        lease_sec=30,
+        heartbeat_interval_sec=3600,  # only the tick loop renews here
+        clock=clock,
+        sleeper=no_wait,
+    )
+    await runner.start(selected.id, "run")
+    assert runner._task is not None
+    await runner._task
+
+    assert runner.get_current().status == "succeeded"
+    assert len(renewals) == 1
+    assert renewals[0].heartbeat_at == got_lock_at[0]
+    assert renewals[0].expires_at == got_lock_at[0] + timedelta(seconds=30)
 
 
 async def test_plan_only_external_manifest_is_refused_before_lease(tmp_path, monkeypatch) -> None:
